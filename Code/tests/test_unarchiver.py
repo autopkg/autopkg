@@ -368,3 +368,38 @@ class TestUnarchiver(unittest.TestCase):
             str(ctx.exception),
             re.compile(r"Unarchiving.*failed: corrupted archive"),
         )
+
+
+class TestNativeExtractorCompressedTars(unittest.TestCase):
+    """The native extractor must read compressed tars, not only plain ones."""
+
+    def _tar(self, directory, suffix, mode):
+        import tarfile
+
+        source = os.path.join(directory, "file.txt")
+        with open(source, "w") as f:
+            f.write("hello")
+        path = os.path.join(directory, "archive." + suffix)
+        with tarfile.open(path, mode) as tar:
+            tar.add(source, arcname="file.txt")
+        return path
+
+    def test_every_tar_format_in_the_registry_reads_its_archive(self):
+        from autopkglib.Unarchiver import NATIVE_EXTRACTORS
+
+        cases = (
+            ("tbz", "w:bz2", "tar_bzip2"),
+            ("tar.bz2", "w:bz2", "tar_bzip2"),
+            ("tar.gz", "w:gz", "tar_gzip"),
+            ("tar", "w", "tar"),
+            ("tar.xz", "w:xz", "tar"),
+        )
+        with TemporaryDirectory() as directory:
+            for suffix, mode, fmt in cases:
+                with self.subTest(suffix=suffix, fmt=fmt):
+                    path = self._tar(directory, suffix, mode)
+                    archive = NATIVE_EXTRACTORS[fmt](path, mode="r")
+                    try:
+                        self.assertIn("file.txt", archive.getnames())
+                    finally:
+                        archive.close()

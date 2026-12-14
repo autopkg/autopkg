@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import tarfile
 import zipfile
-from typing import Union
+from typing import Callable, Union
 
 from autopkglib import Processor, ProcessorError, is_mac
 
@@ -36,14 +36,24 @@ EXTNS = {
     "gzip": ["gzip"],
 }
 
-ExtractorType = Union[type[tarfile.TarFile], type[zipfile.ZipFile]]
 Extractor = Union[tarfile.TarFile, zipfile.ZipFile]
+ExtractorType = Callable[..., Extractor]
+
+
+def _open_tar(path: str, mode: str = "r") -> tarfile.TarFile:
+    """Open a tar archive, letting tarfile detect the compression from the data.
+
+    tarfile.TarFile(path) (the class) reads an uncompressed tar only, so bzip2, gzip and xz archives fail with
+    "invalid header"; tarfile.open() in "r" mode detects the compression itself.
+    """
+    return tarfile.open(path, mode=mode)
+
 
 # Native Python extractors for archive formats
 NATIVE_EXTRACTORS: dict[str, ExtractorType] = {
-    "tar_bzip2": tarfile.TarFile,
-    "tar_gzip": tarfile.TarFile,
-    "tar": tarfile.TarFile,
+    "tar_bzip2": _open_tar,
+    "tar_gzip": _open_tar,
+    "tar": _open_tar,
     "zip": zipfile.ZipFile,
     # gzip not supported for now -- 2020-07-22
 }
