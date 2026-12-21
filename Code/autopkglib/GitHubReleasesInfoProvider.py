@@ -170,6 +170,10 @@ class GitHubReleasesInfoProvider(Processor):
           matches the regex. If not, then the first asset will be
           returned."""
         selected = None
+        # Eligible releases passed over because none of their assets matched,
+        # kept across pages so the warning below can name them.
+        if not hasattr(self, "skipped_releases"):
+            self.skipped_releases = []
         for rel in releases:
             if selected:
                 break
@@ -178,6 +182,7 @@ class GitHubReleasesInfoProvider(Processor):
 
             assets = rel.get("assets")
             if not assets:
+                self.skipped_releases.append(rel)
                 continue
 
             for asset in assets:
@@ -195,6 +200,8 @@ class GitHubReleasesInfoProvider(Processor):
                             break
                     except re.error as e:
                         raise ProcessorError(f"Invalid regex: {e}")
+            if not selected:
+                self.skipped_releases.append(rel)
         if not selected:
             raise NoMatchingReleaseError(
                 "No release assets were found that satisfy the criteria."
@@ -207,9 +214,22 @@ class GitHubReleasesInfoProvider(Processor):
             f"Selected asset '{self.selected_asset['name']}' from release "
             f"'{self.selected_release['name']}'"
         )
+        if self.skipped_releases:
+            # Shown at every verbosity: a newer release that no longer matches
+            # usually means asset_regex is out of date and the recipe is stale.
+            newest = self.skipped_releases[0]
+            names = ", ".join(a["name"] for a in newest.get("assets") or []) or "none"
+            matching = f"matching '{regex}'" if regex else "at all"
+            self.output(
+                f"WARNING: Skipped {len(self.skipped_releases)} newer release(s) "
+                f"with no asset {matching} (newest: '{newest['tag_name']}', "
+                f"assets: {names})",
+                verbose_level=0,
+            )
 
     def main(self) -> None:
         latest_only = self.env.get("latest_only")
+        self.skipped_releases = []
         # Iterate through our list of releases
         page = 1
         while True:
