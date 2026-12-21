@@ -14,7 +14,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 from autopkglib import ProcessorError
@@ -76,6 +78,24 @@ def _fake_releases_with_prerelease():
             ],
         },
     ]
+
+
+def _release_with_asset(tag_name, asset_name, prerelease=False):
+    """Build one release whose only asset has the given name."""
+    return {
+        "tag_name": tag_name,
+        "name": tag_name,
+        "prerelease": prerelease,
+        "body": "",
+        "assets": [
+            {
+                "name": asset_name,
+                "browser_download_url": f"https://example.com/{asset_name}",
+                "url": f"https://api.example.com/assets/{asset_name}",
+                "created_at": "2024-01-01T00:00:00Z",
+            }
+        ],
+    }
 
 
 class TestGitHubReleasesInfoProvider(unittest.TestCase):
@@ -293,6 +313,87 @@ class TestGitHubReleasesInfoProvider(unittest.TestCase):
         self.processor.env = {"github_repo": "autopkg/autopkg", **self.base_env}
         with self.assertRaises(NoMatchingReleaseError):
             self.processor.select_asset(releases, None)
+
+    # --- skipped releases (#1076) ---
+
+    def _select(self, releases, regex):
+        """Run select_asset() and return what it printed."""
+        self.processor.env = {"github_repo": "autopkg/autopkg", **self.base_env}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.processor.select_asset(releases, regex)
+        return out.getvalue()
+
+    def test_select_asset_warns_about_newer_releases_without_a_match(self):
+        """select_asset() says which newer releases it passed over, at any verbosity."""
+        releases = [
+            _release_with_asset("v6.0.6", "pdfsam-basic-6.0.6-windows-x64.msi"),
+            _release_with_asset("v6.0.5", "pdfsam-basic-6.0.5-windows-x64.msi"),
+            _release_with_asset("v7.0.0-beta", "pdfsam-7.0.0.msi", prerelease=True),
+            _release_with_asset("v5.2.9", "pdfsam-5.2.9.msi"),
+        ]
+        printed = self._select(releases, r"pdfsam-[0-9.]+\.msi$")
+        self.assertEqual(self.processor.selected_asset["name"], "pdfsam-5.2.9.msi")
+        self.assertIn(
+            "WARNING: Skipped 2 newer release(s) with no asset matching "
+            "'pdfsam-[0-9.]+\\.msi$' (newest: 'v6.0.6', "
+            "assets: pdfsam-basic-6.0.6-windows-x64.msi)",
+            printed,
+        )
+
+    def test_select_asset_counts_newer_releases_without_assets(self):
+        """A newer release with no assets at all is reported as skipped too."""
+        releases = [
+            {"tag_name": "v2.0", "name": "v2.0", "prerelease": False, "assets": []},
+            _fake_release("v1.0")[0],
+        ]
+        printed = self._select(releases, None)
+        self.assertIn(
+            "WARNING: Skipped 1 newer release(s) with no asset at all "
+            "(newest: 'v2.0', assets: none)",
+            printed,
+        )
+
+    def test_select_asset_no_warning_when_newest_release_matches(self):
+        """No warning when the newest eligible release has a matching asset."""
+        releases = [
+            _release_with_asset("v2.0.0-beta", "beta.pkg", prerelease=True),
+            _release_with_asset("v1.0.0", "stable.pkg"),
+        ]
+        printed = self._select(releases, r"^.*\.pkg$")
+        self.assertEqual(self.processor.selected_asset["name"], "stable.pkg")
+        self.assertNotIn("WARNING", printed)
+
+    def test_main_counts_skipped_releases_across_pages(self):
+        """main() reports releases skipped on earlier pages, and starts each run at zero."""
+        pages = {
+            1: [_release_with_asset("v3.0", "App_new-3.0.exe")],
+            2: [
+                _release_with_asset("v2.0", "App_new-2.0.exe"),
+                _release_with_asset("v1.0", "App-1.0.exe"),
+            ],
+        }
+
+        def side_effect(repo, page=1, per_page=30, latest_only=False):
+            return pages.get(page, [])
+
+        with patch.object(
+            GitHubReleasesInfoProvider, "get_releases", side_effect=side_effect
+        ):
+            for _ in range(2):
+                self.processor.env = {
+                    "github_repo": "autopkg/autopkg",
+                    "asset_regex": r"App-[0-9.]+\.exe$",
+                    **self.base_env,
+                }
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    self.processor.main()
+                self.assertEqual(self.processor.env["version"], "1.0")
+                self.assertIn("Skipped 2 newer release(s)", out.getvalue())
+                self.assertIn(
+                    "(newest: 'v3.0', assets: App_new-3.0.exe)", out.getvalue()
+                )
 
     # --- main ---
 
