@@ -19,11 +19,29 @@
 
 import os.path
 import subprocess
+import tempfile
+from collections.abc import Sequence
 from typing import NoReturn
+from urllib.parse import urlsplit
 
-from autopkglib import Processor, ProcessorError, find_binary, is_windows
+from autopkglib import Processor, ProcessorError, find_binary, is_linux, is_windows
 
 __all__ = ["URLGetter"]
+
+# curl's exit code for a certificate that does not lead to a trusted root.
+_UNTRUSTED = 60
+# With one of these, the recipe says itself what to trust, or may do so in a file.
+_TRUST_OPTIONS = (
+    "--cacert",
+    "--capath",
+    "--ca-native",
+    "--pinnedpubkey",
+    "--config",
+    "-K",
+)
+_MAX_INCOMPLETE_SERVERS = 5
+# The certificates that servers left out, so that a run only looks for them once.
+_missing: dict[str, list[bytes]] = {}
 
 
 class URLGetter(Processor):
@@ -170,21 +188,85 @@ class URLGetter(Processor):
 
     def execute_curl(self, curl_cmd, text=True) -> tuple[str, str, int]:
         """Execute curl command. Return stdout, stderr and return code."""
-        errors = "ignore" if text else None
         try:
-            result = subprocess.run(
-                curl_cmd,
-                shell=False,
-                capture_output=True,
-                check=True,
-                text=text,
-                errors=errors,
-            )
+            try:
+                result = self._run_curl(curl_cmd, text)
+            except subprocess.CalledProcessError as e:
+                if e.returncode != _UNTRUSTED or not is_linux():
+                    raise
+                result = self._run_curl_with_missing_certificates(curl_cmd, text, e)
         except subprocess.CalledProcessError as e:
             stderr = self._curl_stderr_text(e.stderr)
             self.output(f"ERROR: {stderr.removeprefix('curl: ')}")
             raise ProcessorError(stderr) from e
         return result.stdout, result.stderr, result.returncode
+
+    def _run_curl(self, curl_cmd: Sequence[str], text: bool):
+        return subprocess.run(
+            curl_cmd,
+            shell=False,
+            capture_output=True,
+            check=True,
+            text=text,
+            errors="ignore" if text else None,
+        )
+
+    def _run_curl_with_missing_certificates(
+        self,
+        curl_cmd: Sequence[str],
+        text: bool,
+        error: subprocess.CalledProcessError,
+    ):
+        """Run curl again with the certificates that servers left out.
+
+        macOS gets those by itself. Raises error if that is not what was wrong.
+        """
+        # Only Linux has the package that this needs.
+        from autopkglib.certchain import missing_certificates, roots_path
+
+        roots = roots_path()
+        if (
+            roots is None
+            or os.environ.get("SSL_CERT_DIR")
+            or any(str(arg).startswith(_TRUST_OPTIONS) for arg in curl_cmd)
+        ):
+            raise error
+        # A redirect can lead to another server, so curl has to say which one it was.
+        report = ["--write-out", "%{onerror}%{stderr}\n%{url_effective}"]
+        trust: list[str] = []
+        servers: set[str] = set()
+        with tempfile.NamedTemporaryFile(suffix=".pem") as bundle:
+            with open(roots, "rb") as f:
+                bundle.write(f.read() + b"\n")
+            while len(servers) < _MAX_INCOMPLETE_SERVERS:
+                try:
+                    self._run_curl([*curl_cmd, *trust, *report], text)
+                except subprocess.CalledProcessError as e:
+                    url = self._curl_stderr_text(e.stderr).rpartition("\n")[2]
+                else:
+                    raise error
+                server = urlsplit(url).netloc.rpartition("@")[2]
+                if server in servers:
+                    raise error
+                servers.add(server)
+                if server not in _missing:
+                    _missing[server] = missing_certificates(curl_cmd[0], url, roots)
+                    if _missing[server]:
+                        self.output(
+                            f"{server} left out part of its certificate chain, so "
+                            "AutoPkg downloaded and verified the missing part"
+                        )
+                if not _missing[server]:
+                    raise error
+                bundle.write(b"".join(_missing[server]))
+                bundle.flush()
+                trust = ["--cacert", bundle.name]
+                try:
+                    return self._run_curl([*curl_cmd, *trust], text)
+                except subprocess.CalledProcessError as e:
+                    if e.returncode != _UNTRUSTED:
+                        raise
+        raise error
 
     def download_with_curl(self, curl_cmd, text=True) -> str:
         """Launch curl, return its output, and handle failures."""
