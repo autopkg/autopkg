@@ -16,6 +16,7 @@
 
 import os
 import plistlib
+import shutil
 import sys
 import unittest
 from copy import deepcopy
@@ -538,6 +539,222 @@ class TestMunkiImporter(unittest.TestCase):
         summary = self.processor.env["munki_importer_summary_result"]
         self.assertNotIn("old", summary)
         self.assertIn("data", summary)
+
+
+FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures")
+COMPONENT_PKG = os.path.join(FIXTURES, "applefmt", "component.pkg")
+
+
+class TestMunkiImporterLinux(unittest.TestCase):
+    """MunkiImporter off macOS builds the pkginfo itself, for flat packages and a file repo only."""
+
+    def setUp(self):
+        self.tmp_dir = TemporaryDirectory()
+        self.addCleanup(self.tmp_dir.cleanup)
+        self.munki_repo = os.path.join(self.tmp_dir.name, "munki_repo")
+        for sub in ("pkgs", "pkgsinfo", "catalogs"):
+            os.makedirs(os.path.join(self.munki_repo, sub))
+        self.pkg_path = os.path.join(self.tmp_dir.name, "Comp-1.0.pkg")
+        shutil.copy(COMPONENT_PKG, self.pkg_path)
+        self.processor = MunkiImporter()
+        self.processor.env = {
+            "MUNKI_REPO": self.munki_repo,
+            "MUNKI_REPO_PLUGIN": "FileRepo",
+            "MUNKILIB_DIR": "/usr/local/munki",
+            "force_munki_repo_lib": False,
+            "pkg_path": self.pkg_path,
+            "repo_subdirectory": "apps/comp",
+            "pkginfo": {"catalogs": ["production"], "display_name": "Comp"},
+        }
+        platform = patch.object(_munki_importer_mod.sys, "platform", "linux")
+        platform.start()
+        self.addCleanup(platform.stop)
+        popen = patch("subprocess.Popen", side_effect=AssertionError("Popen called"))
+        self.popen = popen.start()
+        self.addCleanup(popen.stop)
+
+    def read_plist(self, path):
+        with open(path, "rb") as fh:
+            return plistlib.load(fh)
+
+    def test_linux_flat_pkg_imports_into_file_repo(self):
+        self.processor.main()
+        env = self.processor.env
+        self.assertTrue(env["munki_repo_changed"])
+        self.assertEqual(
+            env["pkg_repo_path"],
+            os.path.join(self.munki_repo, "pkgs", "apps/comp", "Comp-1.0.pkg"),
+        )
+        self.assertTrue(os.path.isfile(env["pkg_repo_path"]))
+        self.assertEqual(
+            env["pkginfo_repo_path"],
+            os.path.join(self.munki_repo, "pkgsinfo", "apps/comp", "Comp-1.0.plist"),
+        )
+        pkginfo = self.read_plist(env["pkginfo_repo_path"])
+        self.assertEqual(pkginfo["installer_item_location"], "apps/comp/Comp-1.0.pkg")
+        self.assertEqual(pkginfo["name"], "Comp")
+        self.assertEqual(pkginfo["catalogs"], ["production"])
+        self.assertEqual(pkginfo["display_name"], "Comp")
+        self.assertEqual(
+            pkginfo["receipts"],
+            [{"installed_size": 1, "packageid": "com.example.comp", "version": "1.0"}],
+        )
+        self.assertEqual(pkginfo["uninstall_method"], "removepackages")
+        self.assertIn("_metadata", pkginfo)
+        self.assertEqual(env["icon_repo_path"], "")
+        self.assertEqual(env["munki_importer_summary_result"]["data"]["name"], "Comp")
+
+    def test_installer_item_location_uses_forward_slashes(self):
+        # Simulate Windows, where relpath joins with backslashes; Munki locations always use "/".
+        real_relpath = os.path.relpath
+        with (
+            patch.object(_munki_importer_mod.os, "sep", "\\"),
+            patch.object(
+                _munki_importer_mod.os.path,
+                "relpath",
+                side_effect=lambda p, s: real_relpath(p, s).replace("/", "\\"),
+            ),
+        ):
+            self.processor.main()
+        pkginfo = self.read_plist(self.processor.env["pkginfo_repo_path"])
+        self.assertEqual(pkginfo["installer_item_location"], "apps/comp/Comp-1.0.pkg")
+
+    def test_linux_second_import_finds_existing_item(self):
+        self.processor.main()
+        pkginfo = self.read_plist(self.processor.env["pkginfo_repo_path"])
+        with open(os.path.join(self.munki_repo, "catalogs", "all"), "wb") as fh:
+            plistlib.dump([pkginfo], fh)
+        self.processor.env["pkg_path"] = self.pkg_path
+        self.processor.main()
+        self.assertFalse(self.processor.env["munki_repo_changed"])
+        self.assertEqual(self.processor.env["pkginfo_repo_path"], "")
+        self.assertEqual(
+            len(os.listdir(os.path.join(self.munki_repo, "pkgs", "apps/comp"))), 1
+        )
+
+    def test_linux_never_runs_makepkginfo(self):
+        with patch.object(
+            _munki_importer_mod.subprocess,
+            "run",
+            side_effect=AssertionError("run called"),
+        ):
+            self.processor.main()
+            pkginfo = self.processor.make_pkginfo()
+        self.popen.assert_not_called()
+        self.assertEqual(pkginfo["name"], "Comp")
+
+    def test_linux_metadata_additions_merge(self):
+        self.processor.env["metadata_additions"] = {"note": "linux"}
+        self.processor.main()
+        pkginfo = self.read_plist(self.processor.env["pkginfo_repo_path"])
+        self.assertEqual(pkginfo["_metadata"]["note"], "linux")
+        self.assertTrue(pkginfo["_metadata"]["munki_version"].startswith("AutoPkg "))
+
+    def test_linux_non_file_repo_raises(self):
+        cases = [
+            {"MUNKI_REPO_PLUGIN": "GitFileRepo"},
+            {"force_munki_repo_lib": True},
+        ]
+        for update in cases:
+            with self.subTest(update=update):
+                self.processor.env.update(update)
+                with patch.object(
+                    _munki_importer_mod,
+                    "MunkiLib",
+                    side_effect=AssertionError("MunkiLib"),
+                ):
+                    with patch(
+                        "autopkglib.munkirepolibs.MunkiLib",
+                        side_effect=AssertionError("MunkiLib"),
+                    ):
+                        with self.assertRaises(ProcessorError) as ctx:
+                            self.processor.main()
+                self.assertIn("macOS", str(ctx.exception))
+                self.processor.env.update(
+                    {"MUNKI_REPO_PLUGIN": "FileRepo", "force_munki_repo_lib": False}
+                )
+
+    def test_linux_dmg_raises(self):
+        dmg = os.path.join(self.tmp_dir.name, "Comp-1.0.dmg")
+        shutil.copy(COMPONENT_PKG, dmg)
+        bundle = os.path.join(self.tmp_dir.name, "Bundle.pkg")
+        os.makedirs(os.path.join(bundle, "Contents"))
+        not_xar = os.path.join(self.tmp_dir.name, "NotXar.pkg")
+        with open(not_xar, "wb") as fh:
+            fh.write(b"not a xar archive")
+        for path in (
+            dmg,
+            bundle,
+            not_xar,
+            os.path.join(self.tmp_dir.name, "Missing.pkg"),
+        ):
+            with self.subTest(path=os.path.basename(path)):
+                self.processor.env["pkg_path"] = path
+                with self.assertRaises(ProcessorError) as ctx:
+                    self.processor.main()
+                self.assertIn("macOS", str(ctx.exception))
+        self.assertEqual(os.listdir(os.path.join(self.munki_repo, "pkgs")), [])
+
+    def test_linux_appname_or_extra_options_raise(self):
+        cases = {
+            "munkiimport_appname": "Comp.app",
+            "additional_makepkginfo_options": ["--unattended_install"],
+            "uninstaller_pkg_path": self.pkg_path,
+        }
+        for key, value in cases.items():
+            with self.subTest(key=key):
+                self.processor.env[key] = value
+                with self.assertRaises(ProcessorError) as ctx:
+                    self.processor.main()
+                self.assertIn(key, str(ctx.exception))
+                self.assertIn("macOS", str(ctx.exception))
+                del self.processor.env[key]
+        self.assertEqual(os.listdir(os.path.join(self.munki_repo, "pkgs")), [])
+
+    def test_linux_pkgname_is_accepted(self):
+        self.processor.env["munkiimport_pkgname"] = "Other"
+        self.processor.env["pkginfo"] = {}
+        self.processor.main()
+        pkginfo = self.read_plist(self.processor.env["pkginfo_repo_path"])
+        self.assertEqual(pkginfo["name"], "Comp")
+
+    def test_linux_extract_icon_warns_and_skips(self):
+        self.processor.env["extract_icon"] = True
+        with patch.object(
+            _munki_importer_mod, "MunkiLib", side_effect=AssertionError("MunkiLib")
+        ):
+            with patch.object(self.processor, "output") as output:
+                self.processor.main()
+        messages = " ".join(str(call.args[0]) for call in output.call_args_list)
+        self.assertIn("WARNING", messages)
+        self.assertIn("extract_icon", messages)
+        self.assertEqual(self.processor.env["icon_repo_path"], "")
+        self.assertTrue(self.processor.env["munki_repo_changed"])
+        self.assertFalse(os.path.exists(os.path.join(self.munki_repo, "icons")))
+
+    def test_darwin_still_runs_makepkginfo(self):
+        process = MagicMock()
+        process.communicate.return_value = (
+            plistlib.dumps(
+                {
+                    "name": "Comp",
+                    "version": "1.0",
+                    "catalogs": ["testing"],
+                    "_metadata": {},
+                }
+            ),
+            b"",
+        )
+        process.returncode = 0
+        self.popen.side_effect = None
+        self.popen.return_value = process
+        self.processor.env["munkiimport_pkgname"] = "Other"
+        with patch.object(_munki_importer_mod.sys, "platform", "darwin"):
+            pkginfo = self.processor.make_pkginfo()
+        args = self.popen.call_args[0][0]
+        self.assertEqual(args[0], "/usr/local/munki/makepkginfo")
+        self.assertEqual(args[1:], [self.pkg_path, "--pkgname", "Other"])
+        self.assertEqual(pkginfo["name"], "Comp")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>autoremove</key>
+	<false/>
+	<key>catalogs</key>
+	<array>
+		<string>testing</string>
+	</array>
+	<key>installed_size</key>
+	<integer>1</integer>
+	<key>installer_item_hash</key>
+	<string>057e527c3149e2f4eca8fb36e7b01400582d32e10957d709b85327523e9aaf6e</string>
+	<key>installer_item_location</key>
+	<string>product.pkg</string>
+	<key>installer_item_size</key>
+	<integer>2</integer>
+	<key>name</key>
+	<string>product</string>
+	<key>receipts</key>
+	<array>
+		<dict>
+			<key>installed_size</key>
+			<integer>1</integer>
+			<key>packageid</key>
+			<string>com.example.comp</string>
+			<key>version</key>
+			<string>1.0</string>
+		</dict>
+	</array>
+	<key>uninstall_method</key>
+	<string>removepackages</string>
+	<key>uninstallable</key>
+	<true/>
+	<key>version</key>
+	<string>1.0</string>
+</dict>
+</plist>

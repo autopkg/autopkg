@@ -17,15 +17,16 @@
 
 """See docstring for MunkiSetDefaultCatalog class"""
 
-from autopkglib import Processor, log
+from autopkglib import Processor, is_mac, log
 
-try:
-    from Foundation import CFPreferencesCopyAppValue
-except ImportError:
-    log(
-        "WARNING: Failed 'from Foundation import CFPreferencesCopyAppValue' "
-        "in " + __name__
-    )
+if is_mac():
+    try:
+        from Foundation import CFPreferencesCopyAppValue
+    except ImportError:
+        log(
+            "WARNING: Failed 'from Foundation import CFPreferencesCopyAppValue' "
+            "in " + __name__
+        )
 
 __all__ = ["MunkiSetDefaultCatalog"]
 
@@ -33,7 +34,8 @@ __all__ = ["MunkiSetDefaultCatalog"]
 class MunkiSetDefaultCatalog(Processor):
     """Edit current munki pkginfo to set the 'catalog' key to the default
     catalog preference for munkiimport (com.googlecode.munki.munkiimport),
-    if one has been set. Typically this would be run as a preprocessor."""
+    if one has been set. Typically this would be run as a preprocessor.
+    That preference only exists on macOS, so elsewhere nothing is changed."""
 
     description = __doc__
     lifecycle = {"introduced": "0.4.2"}
@@ -45,6 +47,11 @@ class MunkiSetDefaultCatalog(Processor):
     def main(self) -> None:
         if "pkginfo" not in self.env:
             self.env["pkginfo"] = {}
+        if not is_mac():
+            self.output(
+                "munkiimport's preferences only exist on macOS, nothing changed"
+            )
+            return
         default_catalog = CFPreferencesCopyAppValue(
             "default_catalog", "com.googlecode.munki.munkiimport"
         )

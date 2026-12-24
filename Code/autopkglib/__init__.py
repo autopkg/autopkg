@@ -2033,7 +2033,8 @@ def import_processors() -> None:
     #
     #    from Bar.Foo import Foo
     #
-    for name in filter(lambda f: f not in ("__init__", "xattr"), processor_files):
+    non_processors = ("__init__", "munkipkginfo", "xattr")
+    for name in filter(lambda f: f not in non_processors, processor_files):
         processor_class = getattr(
             __import__(__name__ + "." + name, fromlist=[name]), name
         )

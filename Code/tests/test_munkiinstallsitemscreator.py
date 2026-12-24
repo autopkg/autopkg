@@ -14,13 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
+import os
 import plistlib
+import sys
 import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 from autopkglib import ProcessorError
 from autopkglib.MunkiInstallsItemsCreator import MunkiInstallsItemsCreator
+from autopkglib.munkipkginfo import installs_items
+from tests import get_processor_module
 
 try:
     from Foundation import NSDictionary  # noqa: F401
@@ -28,6 +33,8 @@ try:
     HAS_FOUNDATION = True
 except ImportError:
     HAS_FOUNDATION = False
+
+creator_module = get_processor_module(MunkiInstallsItemsCreator)
 
 
 class TestMunkiInstallsItemsCreator(unittest.TestCase):
@@ -37,6 +44,10 @@ class TestMunkiInstallsItemsCreator(unittest.TestCase):
         """Set up test fixtures."""
         self.tmp_dir = TemporaryDirectory()
         self.processor = MunkiInstallsItemsCreator()
+        # These cover makepkginfo. TestInstallsItemsOffMacOS covers the Python code.
+        mac = patch.object(creator_module, "is_mac", return_value=True)
+        mac.start()
+        self.addCleanup(mac.stop)
         self.processor.env = {
             "installs_item_paths": ["/Applications/TestApp.app"],
         }
@@ -357,6 +368,21 @@ class TestMunkiInstallsItemsCreator(unittest.TestCase):
         installs = self.processor.env["additional_pkginfo"]["installs"]
         self.assertEqual(installs[0]["version_comparison_key"], "CFBundleVersion")
 
+    def test_version_comparison_key_plain_dict(self):
+        """The documented form works for a dictionary from any kind of recipe."""
+        path = "/Applications/TestApp.app"
+        self.processor.env["version_comparison_key"] = {path: "CFBundleVersion"}
+        mock_proc = self._create_mock_process(
+            returncode=0, stdout=self._create_sample_makepkginfo_output()
+        )
+        with (
+            patch("subprocess.Popen", return_value=mock_proc),
+            patch.object(self.processor, "output"),
+        ):
+            self.processor.create_installs_items()
+        installs = self.processor.env["additional_pkginfo"]["installs"]
+        self.assertEqual(installs[0]["version_comparison_key"], "CFBundleVersion")
+
     @unittest.skipUnless(HAS_FOUNDATION, "Foundation not available")
     def test_version_comparison_key_dict(self):
         """Test setting version_comparison_key as dictionary for specific paths."""
@@ -550,6 +576,169 @@ class TestMunkiInstallsItemsCreator(unittest.TestCase):
 
         # Should not set minimum_os_version
         self.assertNotIn("minimum_os_version", self.processor.env)
+
+
+class TestInstallsItemsOffMacOS(unittest.TestCase):
+    """The Python replacement for "makepkginfo -f"."""
+
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = tmp.name
+
+    def bundle(self, path, info, folder="Contents"):
+        where = os.path.join(self.root, path, folder)
+        os.makedirs(where)
+        with open(os.path.join(where, "Info.plist"), "wb") as f:
+            if isinstance(info, bytes):
+                f.write(info)
+            else:
+                plistlib.dump(info, f)
+        return os.path.join(self.root, path)
+
+    def file(self, path, data):
+        where = os.path.join(self.root, path)
+        with open(where, "wb") as f:
+            f.write(data)
+        return where
+
+    def item(self, path):
+        items, missing = installs_items([path])
+        self.assertEqual(missing, [])
+        self.assertEqual(items[0].pop("path"), path)
+        return items[0]
+
+    def test_application(self):
+        info = {
+            "CFBundleName": "Foo",
+            "CFBundleIdentifier": "x.foo",
+            "CFBundleShortVersionString": "1.2",
+            "CFBundleVersion": "34",
+            "LSMinimumSystemVersion": "12.0",
+            "CFBundleExecutable": "Foo",
+        }
+        expected = {
+            "type": "application",
+            "minosversion": "12.0",
+            "version_comparison_key": "CFBundleShortVersionString",
+            **{k: v for k, v in info.items() if k.startswith("CFBundle")},
+        }
+        del expected["CFBundleExecutable"]
+        self.assertEqual(self.item(self.bundle("Foo.app", info)), expected)
+
+    def test_other_bundles_and_version_keys(self):
+        for i, (info, key) in enumerate(
+            (
+                ({"CFBundleVersion": "3"}, "CFBundleVersion"),
+                (
+                    {"CFBundleShortVersionString": "v1", "CFBundleVersion": "3"},
+                    "CFBundleVersion",
+                ),
+                ({"CFBundleShortVersionString": "v1"}, None),
+                (
+                    {"CFBundleShortVersionString": "", "CFBundleVersion": "3"},
+                    "CFBundleVersion",
+                ),
+            )
+        ):
+            with self.subTest(info):
+                item = self.item(self.bundle(f"{i}.plugin", info, "Resources"))
+                self.assertEqual(item["type"], "bundle")
+                self.assertEqual(item.get("version_comparison_key"), key)
+
+    def test_minimum_os_by_architecture(self):
+        info = {
+            "CFBundleVersion": "1",
+            "LSMinimumSystemVersionByArchitecture": {"arm64": "11.0", "x86_64": "10.9"},
+        }
+        self.assertEqual(self.item(self.bundle("a.app", info))["minosversion"], "11.0")
+        info["LSMinimumSystemVersionByArchitecture"]["i386"] = 10
+        self.assertNotIn("minosversion", self.item(self.bundle("b.app", info)))
+
+    def test_folder_that_looks_like_an_application(self):
+        info = {"CFBundleVersion": "1", "CFBundlePackageType": "APPL"}
+        self.assertEqual(self.item(self.bundle("Tool", info))["type"], "bundle")
+        info["CFBundleExecutable"] = "run"
+        path = self.bundle("Tool2", info)
+        os.makedirs(os.path.join(path, "Contents/MacOS"))
+        self.file("Tool2/Contents/MacOS/run", b"")
+        self.assertEqual(self.item(path)["type"], "application")
+
+    def test_plists_and_plain_files(self):
+        versioned = plistlib.dumps({"CFBundleVersion": "7", "CFBundleName": "n"})
+        self.assertEqual(
+            self.item(self.file("v.plist", versioned)),
+            {
+                "type": "plist",
+                "CFBundleVersion": "7",
+                "version_comparison_key": "CFBundleVersion",
+            },
+        )
+        for name, data in (("p.plist", plistlib.dumps({"a": "b"})), ("bin", b"\0x")):
+            self.assertEqual(
+                self.item(self.file(name, data)),
+                {"type": "file", "md5checksum": hashlib.md5(data).hexdigest()},
+            )
+        os.mkdir(os.path.join(self.root, "folder"))
+        self.assertEqual(self.item(os.path.join(self.root, "folder")), {"type": "file"})
+
+    def test_bundle_without_a_usable_plist_is_a_file(self):
+        self.assertEqual(self.item(self.bundle("bad.app", b"junk")), {"type": "file"})
+        self.assertEqual(self.item(self.bundle("list.app", ["a"])), {"type": "file"})
+        name_only = self.item(self.bundle("n.app", {"CFBundleName": "N"}))
+        self.assertEqual(name_only, {"type": "file", "CFBundleName": "N"})
+
+    def test_missing_items_and_trailing_slash(self):
+        path = self.bundle("Foo.app", {"CFBundleVersion": "1"})
+        items, missing = installs_items([path + "/", path + "x"])
+        self.assertEqual([i["path"] for i in items], [path])
+        self.assertEqual(missing, [path + "x"])
+
+    @unittest.skipIf(sys.platform == "win32", "needs POSIX paths")
+    def test_processor(self):
+        info = {"CFBundleVersion": "1", "LSMinimumSystemVersion": "12.0"}
+        self.bundle("Applications/Foo.app", info)
+        processor = MunkiInstallsItemsCreator()
+        processor.env = {
+            "faux_root": self.root,
+            "installs_item_paths": ["/Applications/Foo.app", "/nope"],
+            "derive_minimum_os_version": True,
+            "version_comparison_key": {"/Applications/Foo.app": "CFBundleVersion"},
+        }
+        with (
+            patch.object(creator_module, "is_mac", return_value=False),
+            patch("subprocess.Popen", side_effect=AssertionError),
+            patch.object(processor, "output") as output,
+        ):
+            processor.main()
+        pkginfo = processor.env["additional_pkginfo"]
+        self.assertEqual(pkginfo["minimum_os_version"], "12.0")
+        self.assertEqual(
+            [i["path"] for i in pkginfo["installs"]], ["/Applications/Foo.app"]
+        )
+        output.assert_any_call(f"Item {self.root}/nope doesn't exist. Skipping.")
+
+    @unittest.skipUnless(sys.platform in ("darwin", "linux"), "needs POSIX paths")
+    def test_processor_finds_items_with_another_case(self):
+        self.bundle("Library/WacomTablet.prefpane", {"CFBundleVersion": "6.4"})
+        path = "/Library/WacomTablet.prefPane"
+        processor = MunkiInstallsItemsCreator()
+        processor.env = {
+            "faux_root": self.root,
+            "installs_item_paths": [path],
+            "version_comparison_key": {path: "CFBundleVersion"},
+        }
+        with patch.object(creator_module, "is_mac", return_value=False):
+            processor.main()
+        # The recipe's spelling stays, as it does with Munki's tool on a Mac.
+        item = {
+            "CFBundleVersion": "6.4",
+            "path": path,
+            "type": "bundle",
+            "version_comparison_key": "CFBundleVersion",
+        }
+        installs = processor.env["additional_pkginfo"]["installs"]
+        self.assertEqual(installs, [item])
 
 
 if __name__ == "__main__":
