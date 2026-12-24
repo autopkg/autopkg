@@ -15,10 +15,11 @@ Most recipes now work on Linux. [Running AutoPkg on Linux](docs/Linux.md) has th
 - `MunkiImporter` imports flat packages and disk images into a `FileRepo` repo, and `MunkiInfoCreator` and `MunkiInstallsItemsCreator` work without Munki's tools. `MunkiSetDefaultCatalog` leaves the pkginfo alone instead of failing with a `NameError`.
 - Every processor that reads from a disk image works, with 7-Zip 25.01 or later, and `hfstar` and `apfs-tool` if they are installed.
 - `DmgCreator` makes APFS and HFS+ images. The new `dmg_tool` input variable picks the program for HFS+.
+- `StopProcessingIf` evaluates predicates with the `moof` library, which gives the same results as macOS. This works on Windows too.
 - There is a `Dockerfile` with everything that AutoPkg needs.
 - Paths in recipes that differ from the real ones only in upper and lower case are found.
 - Downloads work from servers that leave out part of their certificate chain.
-- `cryptography` and `asn1crypto` are new requirements, on Linux only. `cryptography` and `pytokens` are installed from prebuilt wheels.
+- `cryptography` and `asn1crypto` are new requirements, on Linux only. `moof` is a new one on Linux and Windows. `cryptography`, `moof` and `pytokens` are installed from prebuilt wheels.
 
 ### Packages on Windows
 

@@ -29,7 +29,7 @@ Processors that run a Mac program themselves, such as `hdiutil`, `sips` or one t
 
 ## Without Docker
 
-On Debian or Ubuntu, install the build tools and headers first (the pinned requirements are built from source, except `cryptography` and `pytokens`, which use prebuilt wheels), and have Python 3.11 with the `venv` module available as `python3.11` (from your distribution, the deadsnakes PPA, `uv`, or python.org):
+On Debian or Ubuntu, install the build tools and headers first (the pinned requirements are built from source, except `cryptography`, `moof` and `pytokens`, which use prebuilt wheels), and have Python 3.11 with the `venv` module available as `python3.11` (from your distribution, the deadsnakes PPA, `uv`, or python.org):
 
 ```
 sudo apt-get update
@@ -144,6 +144,10 @@ Custom processors that run `productbuild --distribution` can use `build_product_
 
 `Unarchiver` on Linux uses Python's own zip and tar extraction. Tar extraction relies on the `tarfile` data filter and refuses to run without it. The filter had bypasses (CVE-2025-4517 and related) that were fixed in Python 3.10.18, 3.11.13, 3.12.11 and 3.13.4, so those are the recommended minimum patch levels for native extraction.
 
+## Predicates
+
+`StopProcessingIf` evaluates its predicate with [`moof`](https://github.com/keeleysam/moof) instead of Apple's Foundation. It behaves like `NSPredicate` on the current macOS. A predicate that does not parse, or that compares things that can't be compared, is an error, as on macOS.
+
 ## Known gaps
 
 - No certificate revocation checking.
@@ -160,5 +164,6 @@ Some of this works on Windows too:
 - `FlatPkgUnpacker`, `PkgPayloadUnpacker`, `PkgExtractor` and `FlatPkgPacker`
 - `MunkiImporter` and `MunkiInfoCreator` for flat packages, and `MunkiInstallsItemsCreator`
 - `CodeSignatureVerifier` for flat packages, after `pip install cryptography asn1crypto`
+- `StopProcessingIf`
 
 Building packages, checking the signatures of apps, and disk images don't work there.

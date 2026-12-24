@@ -24,6 +24,12 @@ setuptools
 xattr; sys_platform == 'darwin' or sys_platform == 'linux'
 
 #
+# Linux and Windows Requirements
+#
+# NSPredicate without Foundation: Code/autopkglib/StopProcessingIf.py
+moof; sys_platform != 'darwin'
+
+#
 # Linux Requirements
 #
 # Verifying flat package signatures: Code/autopkglib/applefmt/pkgsig.py
