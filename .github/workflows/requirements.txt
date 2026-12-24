@@ -10,7 +10,8 @@ cffi==2.0.0
 cfgv==3.4.0
 click==8.3.0
 distlib==0.4.4
-filelock==4.2.4
+filelock==4.1.0; python_version < '3.11'
+filelock==4.2.4; python_version >= '3.11'
 flake8==7.3.0
 flake8-bugbear==24.12.12
 identify==2.6.15
