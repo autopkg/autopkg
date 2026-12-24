@@ -3,12 +3,14 @@
 # See below for *nix and MacOS requirements.
 #
 appdirs==1.4.4
+asn1crypto==1.5.1
 attrs==25.4.0
 black==26.10.1
 certifi==2026.10.19
 cffi==2.0.0
 cfgv==3.4.0
 click==8.3.0
+cryptography==51.0.1
 distlib==0.4.4
 filelock==4.2.4
 flake8==7.3.0

@@ -16,6 +16,7 @@
 
 """See docstring for CodeSignatureVerifier class"""
 
+import importlib
 import os.path
 import re
 import subprocess
@@ -29,6 +30,14 @@ from autopkglib.DmgMounter import DmgMounter
 __all__ = ["CodeSignatureVerifier"]
 
 RE_AUTHORITY_PKGUTIL = re.compile(r"\s+[1-9]+\. (?P<authority>.*)\n")
+
+MACOS_ONLY_MESSAGE = (
+    "Code signature verification is only supported on macOS, except for flat "
+    ".pkg installer packages, which are verified in Python on Linux. The "
+    "'codesign' and 'pkgutil' utilities are not available on this platform. "
+    "Note that all verification can be disabled by setting the variable "
+    "DISABLE_CODE_SIGNATURE_VERIFICATION to a non-empty value."
+)
 
 
 def _version_tuple(version_string: str) -> tuple[int, int, int]:
@@ -44,7 +53,11 @@ def _version_tuple(version_string: str) -> tuple[int, int, int]:
 
 
 class CodeSignatureVerifier(DmgMounter):
-    """Verifies application bundle or installer package signature."""
+    """Verifies application bundle or installer package signature.
+
+    On Linux, flat .pkg signatures are verified in Python against Apple's roots.
+    There is no revocation check there. Everything else is macOS-only.
+    """
 
     description = __doc__
     lifecycle = {"introduced": "0.3.1"}
@@ -107,6 +120,16 @@ class CodeSignatureVerifier(DmgMounter):
                 "Defaults to True, which passes '--strict' to codesign; set to "
                 "False to pass '--no-strict'. Note that this option is ignored if "
                 "the current system version is less than 10.11."
+            ),
+        },
+        "allow_unconfirmed_signing_time": {
+            "required": False,
+            "default": True,
+            "description": (
+                "Boolean value to accept a package whose certificate has expired if "
+                "the signer says that it was signed before that. Only a trusted "
+                "timestamp can confirm this. pkgutil always accepts it, so setting "
+                "this to False has no effect on macOS."
             ),
         },
         "codesign_additional_arguments": {
@@ -251,6 +274,58 @@ class CodeSignatureVerifier(DmgMounter):
         # Return a tuple with boolean status and
         # a list with certificate authority names
         return proc.returncode == 0, authority_name_chain
+
+    def check_installer_package_signature(self, path):
+        """Return (valid, authority names) for an installer package.
+
+        On macOS this runs pkgutil.
+        Elsewhere only a flat .pkg file is supported, and it is verified in Python.
+        There a failed verification raises ProcessorError with the reason.
+        """
+        if sys.platform == "darwin":
+            return self.pkgutil_check_signature(path)
+
+        if not (path.lower().endswith(".pkg") and os.path.isfile(path)):
+            raise ProcessorError(MACOS_ONLY_MESSAGE)
+        pkgsig = self._import_verifier("pkgsig")
+        try:
+            names = pkgsig.verify_package_signature(
+                path, allow_signing_time=self._allows_unconfirmed_signing_time()
+            )
+        except pkgsig.SignatureError as err:
+            # The reason is one short line, so it goes in the error itself.
+            raise ProcessorError(
+                f"Code signature verification failed: {err}. Note that all "
+                "verification can be disabled by setting the variable "
+                "DISABLE_CODE_SIGNATURE_VERIFICATION to a non-empty value."
+            ) from err
+        for index, name in enumerate(names, start=1):
+            self.output(f"    {index}. {name}")
+        return True, names
+
+    def _allows_unconfirmed_signing_time(self):
+        """Return the setting, which is a string if it comes from the command line."""
+        value = self.env.get("allow_unconfirmed_signing_time", True)
+        if value is None or isinstance(value, (bool, int)):
+            return value is None or bool(value)
+        text = str(value).strip().lower()
+        if text not in ("true", "yes", "1", "false", "no", "0", ""):
+            raise ProcessorError(
+                f"'allow_unconfirmed_signing_time' must be true or false, not {value!r}"
+            )
+        return text in ("true", "yes", "1")
+
+    @staticmethod
+    def _import_verifier(name):
+        """Import a Python verifier, whose libraries are not installed everywhere."""
+        try:
+            return importlib.import_module(f"autopkglib.applefmt.{name}")
+        except ImportError as err:
+            raise ProcessorError(
+                "Verifying signatures on this platform needs the "
+                "'cryptography' and 'asn1crypto' Python libraries "
+                f"({err}). See 'Running on Linux' in the README."
+            ) from err
 
     def process_code_signature(self, path):
         """Verifies the code signature for a path"""
@@ -400,8 +475,10 @@ class CodeSignatureVerifier(DmgMounter):
                 "DISABLE_CODE_SIGNATURE_VERIFICATION to a non-empty value."
             )
 
-        # Run 'pkgutil --check-signature <path>'
-        pkgutil_succeeded, authority_names = self.pkgutil_check_signature(path)
+        # Run 'pkgutil --check-signature <path>', or the Python verifier.
+        pkgutil_succeeded, authority_names = self.check_installer_package_signature(
+            path
+        )
 
         if not pkgutil_succeeded:
             raise ProcessorError(
@@ -428,12 +505,6 @@ class CodeSignatureVerifier(DmgMounter):
                 "WARNING: Code signature verification disabled for this recipe run."
             )
             return
-        if sys.platform != "darwin":
-            raise ProcessorError(
-                "Code signature verification is only supported on macOS. "
-                "The 'codesign' and 'pkgutil' utilities are not available "
-                "on this platform."
-            )
 
         # Validate argument types before doing any work.
         requirement = self.env.get("requirement")
@@ -487,12 +558,19 @@ class CodeSignatureVerifier(DmgMounter):
                     f"globbed '{input_path}'."
                 )
 
+            # Only a flat .pkg can be verified off macOS.
+            file_extension = os.path.splitext(matched_input_path)[1]
+            if sys.platform != "darwin":
+                if file_extension.lower() != ".pkg":
+                    raise ProcessorError(MACOS_ONLY_MESSAGE)
+                self.process_installer_package(matched_input_path)
+                return
+
             # Get current Darwin kernel version
             darwin_version = os.uname()[2]
 
             # Get the input file extension and use pkgutil
             # for .pkg, .mpkg and .xip files.
-            file_extension = os.path.splitext(matched_input_path)[1]
             if file_extension in [".pkg", ".mpkg", ".xip"]:
                 # Check the kernel version to make sure we're running on
                 # 10.7 or later (10.6.8 == Darwin Kernel Version 10.8.0)

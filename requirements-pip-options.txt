@@ -1,0 +1,3 @@
+--no-binary :all:
+--only-binary cryptography
+--only-binary pytokens

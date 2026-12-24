@@ -24,6 +24,13 @@ setuptools
 xattr; sys_platform == 'darwin' or sys_platform == 'linux'
 
 #
+# Linux Requirements
+#
+# Verifying flat package signatures: Code/autopkglib/applefmt/pkgsig.py
+asn1crypto; sys_platform == 'linux'
+cryptography; sys_platform == 'linux'
+
+#
 # macOS Requirements
 #
 pyobjc-core; sys_platform == 'darwin'

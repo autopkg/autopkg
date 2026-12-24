@@ -7,10 +7,12 @@ on:
       - master
     paths:
       - "requirements.in"
+      - "requirements-pip-options.txt"
       - ".github/workflows/update_requirements.yml"
   pull_request:
     paths:
       - "requirements.in"
+      - "requirements-pip-options.txt"
       - ".github/workflows/update_requirements.yml"
 
 jobs:
@@ -34,7 +36,8 @@ jobs:
       - name: Rebuild requirements.txt
         run: |
           uv pip compile requirements.in --universal --python-version 3.11 --output-file requirements.txt --quiet
-          echo "--no-binary :all:" >> requirements.txt
+          # Scripts/make_new_release.py appends the same file.
+          cat requirements-pip-options.txt >> requirements.txt
 
       - name: Commit updated requirements.txt
         if: github.event_name == 'push'
