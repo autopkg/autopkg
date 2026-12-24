@@ -1711,6 +1711,9 @@ class AutoPackager:
                     f"Unable to import '{step['Processor']}', likely due "
                     "to syntax or Python error."
                 )
+                # Show the loader's own reason, not only in the exception chain.
+                if str(err):
+                    msg += f" {err}"
                 raise AutoPackagerError(msg) from err
             # Add arguments to set of variables.
             variables.update(set(step.get("Arguments", {}).keys()))
@@ -1995,6 +1998,20 @@ def add_processor(name, processor_object) -> None:
         _PROCESSOR_NAMES.append(name)
 
 
+def reset_processor_registry() -> None:
+    """Forget every processor loaded from a recipe and restore the core set.
+
+    A shared processor may have the same name as a core one, and takes its place
+    in the registry. Called between recipes so it can't also serve a later
+    recipe, whose trust info never covered it."""
+    for name in list(_PROCESSORS):
+        if name not in _CORE_PROCESSOR_NAMES:
+            del _PROCESSORS[name]
+    for name in _CORE_PROCESSOR_NAMES:
+        _PROCESSORS[name] = globals()[name]
+    _PROCESSOR_NAMES[:] = list(_CORE_PROCESSOR_NAMES)
+
+
 def extract_processor_name_with_recipe_identifier(
     processor_name,
 ) -> tuple[str, str | None]:
@@ -2132,6 +2149,14 @@ def get_processor(processor_name, verbose=None, recipe=None, env=None):
         for directory in deduped_processors:
             processor_filename = os.path.join(directory, processor_name + ".py")
             if os.path.exists(processor_filename):
+                # Trust info skips unqualified core names, so this file would run
+                # unverified. A qualified name is hashed, so it isn't refused above.
+                if processor_name in _CORE_PROCESSOR_NAMES:
+                    raise AutoPackagerLoadError(
+                        f"{processor_filename} would replace the core processor "
+                        f"{processor_name!r}. Rename it, or refer to it by recipe "
+                        f"identifier (identifier/{processor_name})."
+                    )
                 _load_processor_from_file(processor_name, processor_filename, verbose)
                 # we've added a Processor, so stop searching
                 break
