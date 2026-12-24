@@ -33,7 +33,8 @@ RE_AUTHORITY_PKGUTIL = re.compile(r"\s+[1-9]+\. (?P<authority>.*)\n")
 
 MACOS_ONLY_MESSAGE = (
     "Code signature verification is only supported on macOS, except for flat "
-    ".pkg installer packages, which are verified in Python on Linux. The "
+    ".pkg installer packages, apps, other bundles and command line tools, which "
+    "are verified in Python on Linux. The "
     "'codesign' and 'pkgutil' utilities are not available on this platform. "
     "Note that all verification can be disabled by setting the variable "
     "DISABLE_CODE_SIGNATURE_VERIFICATION to a non-empty value."
@@ -55,8 +56,9 @@ def _version_tuple(version_string: str) -> tuple[int, int, int]:
 class CodeSignatureVerifier(DmgMounter):
     """Verifies application bundle or installer package signature.
 
-    On Linux, flat .pkg signatures are verified in Python against Apple's roots.
-    There is no revocation check there. Everything else is macOS-only.
+    On Linux, the signatures of flat .pkg files, apps, other bundles and tools
+    are verified in Python against Apple's roots. There is no revocation check.
+    Disk images, .mpkg and .xip files are macOS-only.
     """
 
     description = __doc__
@@ -156,10 +158,8 @@ class CodeSignatureVerifier(DmgMounter):
         Runs 'codesign --verify --verbose <path>'. Returns True if
         codesign exited with 0 and False otherwise.
         """
-        # Code signature verification is only supported on macOS
         if sys.platform != "darwin":
             raise ProcessorError(
-                "Code signature verification is only supported on macOS. "
                 "The 'codesign' utility is not available on this platform."
             )
 
@@ -327,6 +327,33 @@ class CodeSignatureVerifier(DmgMounter):
                 f"({err}). See 'Running on Linux' in the README."
             ) from err
 
+    def python_verify_code(self, path, requirement, strict, deep, arguments):
+        """Verify an app, another bundle or a tool without codesign.
+
+        Raises ProcessorError with the reason if the signature is not valid.
+        """
+        if arguments:
+            raise ProcessorError(
+                "'codesign_additional_arguments' is only supported on macOS."
+            )
+        codesig = self._import_verifier("codesig")
+        try:
+            names = codesig.verify_code_signature(
+                path,
+                requirement,
+                # None means codesign's defaults. Only an explicit False is less strict.
+                strict=strict is None or bool(strict),
+                deep=bool(deep),
+            )
+        except codesig.CodeSignatureError as err:
+            raise ProcessorError(
+                f"Code signature verification failed: {err}. Note that all "
+                "verifications can be disabled by setting the variable "
+                "DISABLE_CODE_SIGNATURE_VERIFICATION to a non-empty value."
+            ) from err
+        for index, name in enumerate(names, start=1):
+            self.output(f"    {index}. {name}")
+
     def process_code_signature(self, path):
         """Verifies the code signature for a path"""
         self.output("Verifying code signature...")
@@ -387,7 +414,16 @@ class CodeSignatureVerifier(DmgMounter):
                 "DISABLE_CODE_SIGNATURE_VERIFICATION to a non-empty value."
             )
 
-        if self.codesign_verify(
+        if sys.platform != "darwin":
+            self.python_verify_code(
+                path,
+                requirement,
+                strict_verification,
+                deep_verification,
+                codesign_additional_arguments,
+            )
+            self.output("Signature is valid")
+        elif self.codesign_verify(
             path,
             requirement,
             strict_verification,
@@ -558,12 +594,18 @@ class CodeSignatureVerifier(DmgMounter):
                     f"globbed '{input_path}'."
                 )
 
-            # Only a flat .pkg can be verified off macOS.
             file_extension = os.path.splitext(matched_input_path)[1]
             if sys.platform != "darwin":
-                if file_extension.lower() != ".pkg":
+                if file_extension.lower() == ".pkg":
+                    self.process_installer_package(matched_input_path)
+                    return
+                # Windows does not keep the links and file names that bundles need.
+                if (
+                    file_extension.lower() in (".mpkg", ".xip", ".dmg")
+                    or sys.platform == "win32"
+                ):
                     raise ProcessorError(MACOS_ONLY_MESSAGE)
-                self.process_installer_package(matched_input_path)
+                self.process_code_signature(matched_input_path)
                 return
 
             # Get current Darwin kernel version

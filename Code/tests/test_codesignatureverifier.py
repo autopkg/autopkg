@@ -211,7 +211,7 @@ class TestCodeSignatureVerifierLinux(unittest.TestCase):
             handle.write(b"xar!")
         return path
 
-    def _run(self, processor, pkgsig=None, uname="7.3.0-12-generic"):
+    def _run(self, processor, pkgsig=None, uname="7.3.0-12-generic", codesig=None):
         patches = [
             patch.object(self.module.sys, "platform", "linux"),
             patch.object(
@@ -226,6 +226,10 @@ class TestCodeSignatureVerifierLinux(unittest.TestCase):
         if pkgsig is not None:
             patches.append(
                 patch.dict(sys.modules, {"autopkglib.applefmt.pkgsig": pkgsig})
+            )
+        if codesig is not None:
+            patches.append(
+                patch.dict(sys.modules, {"autopkglib.applefmt.codesig": codesig})
             )
         for each in patches:
             each.start()
@@ -282,6 +286,59 @@ class TestCodeSignatureVerifierLinux(unittest.TestCase):
         # The reason is in the error itself, not only in verbose output.
         self.assertIn("TOC checksum does not match", str(ctx.exception))
         self.assertIn("DISABLE_CODE_SIGNATURE_VERIFICATION", str(ctx.exception))
+
+    def _app(self, **env):
+        path = os.path.join(self.tmp.name, "Foo.app")
+        os.makedirs(path, exist_ok=True)
+        return self._processor(path, requirement="identifier x", **env)
+
+    def test_linux_app_uses_python_verifier(self):
+        for env, strict, deep in (
+            ({}, True, True),
+            ({"strict_verification": None}, True, True),
+            ({"strict_verification": False}, False, True),
+            ({"deep_verification": False}, True, False),
+        ):
+            fake = Mock(CodeSignatureError=_FakeSignatureError)
+            fake.verify_code_signature.return_value = NAMES
+            processor = self._app(**env)
+            with self.subTest(env=env):
+                self._run(processor, codesig=fake)
+                fake.verify_code_signature.assert_called_once_with(
+                    processor.env["input_path"],
+                    "identifier x",
+                    strict=strict,
+                    deep=deep,
+                )
+
+    def test_linux_app_failure_raises_with_the_reason(self):
+        fake = Mock(CodeSignatureError=_FakeSignatureError)
+        fake.verify_code_signature.side_effect = _FakeSignatureError("a.txt was added")
+        with self.assertRaisesRegex(
+            ProcessorError, "Code signature verification failed: a.txt was added"
+        ):
+            self._run(self._app(), codesig=fake)
+
+    def test_windows_app_raises_macos_only(self):
+        with patch.object(self.module.sys, "platform", "win32"):
+            with self.assertRaisesRegex(ProcessorError, "only supported on macOS"):
+                self._app().main()
+
+    def test_linux_app_needs_a_requirement(self):
+        fake = Mock(CodeSignatureError=_FakeSignatureError)
+        processor = self._app()
+        del processor.env["requirement"]
+        with self.assertRaisesRegex(ProcessorError, "No 'requirement' set"):
+            self._run(processor, codesig=fake)
+        fake.verify_code_signature.assert_not_called()
+
+    def test_linux_app_refuses_additional_arguments(self):
+        """They could make codesign stricter, so they are not ignored."""
+        fake = Mock(CodeSignatureError=_FakeSignatureError)
+        processor = self._app(codesign_additional_arguments=["--check-notarization"])
+        with self.assertRaisesRegex(ProcessorError, "only supported on macOS"):
+            self._run(processor, codesig=fake)
+        fake.verify_code_signature.assert_not_called()
 
     def test_linux_mpkg_xip_and_dmg_raise_macos_only(self):
         for name in ("Foo.mpkg", "Foo.xip", "Foo.dmg"):
