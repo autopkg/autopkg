@@ -1,0 +1,176 @@
+diff --git a/lib/libhfs/libhfs.c b/lib/libhfs/libhfs.c
+index 53aafb6..3d55076 100644
+--- a/lib/libhfs/libhfs.c
++++ b/lib/libhfs/libhfs.c
+@@ -1296,12 +1296,10 @@ hfslib_find_attribute_records_for_cnid(hfs_volume* in_vol, hfs_cnid_t cnid,
+ 				/*
+ 				 * we're at the end of a leaf node. if we're here we may
+ 				 * have found matching keys in this or the subsequent node
+-				 * either way we need to continue the search horizontally.
+-				 * continue for one more node, unless our key already matches
+-				 * in which case continue for as long as we can
++				 * either way we need to continue the search horizontally,
++				 * which ends at the first key with a greater cnid
+ 				 */
+-				if (cnid == curkey->cnid || curnode != nd.blink)
+-					curnode = nd.flink;
++				curnode = nd.flink;
+ 			}
+ 
+ 			if (cnid == curkey->cnid && curkey->start_block == 0) {
+@@ -1385,6 +1383,7 @@ hfslib_get_directory_contents(
+ 	uint64_t			bytesread;
+ 	uint32_t			curnode;
+ 	uint32_t			lastnode;
++	uint32_t			nodes_visited;
+ 	uint16_t*			recsizes;
+ 	uint16_t			numextents;
+ 	uint16_t			recnum;
+@@ -1399,6 +1398,7 @@ hfslib_get_directory_contents(
+ 	buffer = NULL;
+ 	extents = NULL;
+ 	lastnode = 0;
++	nodes_visited = 0;
+ 	recs = NULL;
+ 	recsizes = NULL;
+ 	*out_numchildren = 0;
+@@ -1424,6 +1424,9 @@ hfslib_get_directory_contents(
+ 		hfslib_free_recs(&recs, &recsizes, &nd.num_recs, cbargs);
+ 		recnum = 0;
+ 
++		if (nodes_visited++ >= in_vol->chr.total_nodes)
++			HFS_LIBERR("catalog node links form a loop");
++
+ 		if (hfslib_readd_with_extents(in_vol, buffer, &bytesread, 
+ 			in_vol->chr.node_size, curnode * in_vol->chr.node_size, extents, 
+ 			numextents, cbargs) != 0)
+@@ -1534,6 +1537,13 @@ hfslib_get_directory_contents(
+ 				}
+ 			}
+ 		}
++
++		/*
++		 * This was the last leaf node, so the folder with the greatest CNID
++		 * ends here. Node 0, which is what flink says, is the header node.
++		 */
++		if (nd.kind == HFS_LEAFNODE && nd.flink == 0)
++			break;
+ 	}
+ 
+ 	result = 0;
+diff --git a/lib/libhfs/libhfs.h b/lib/libhfs/libhfs.h
+index 98e2db4..dca1e4b 100644
+--- a/lib/libhfs/libhfs.h
++++ b/lib/libhfs/libhfs.h
+@@ -150,6 +150,10 @@ enum {
+ 	HFS_MAX_EXT_KEY_LEN	= 10
+ };
+ 
++enum {
++	HFS_HAS_LINK_CHAIN_MASK = 0x0020 /* catalog record flag of hard links */
++};
++
+ enum {
+ 	HFS_DIR_HARD_LINK_FILE_TYPE = 0x66647270, /* 'fdrp' */
+ 	HFS_MACS_CREATOR = 0x4d414353, /* 'MACS' */
+diff --git a/lib/libhfsuser/decmpfs.c b/lib/libhfsuser/decmpfs.c
+index 83e984a..2c68034 100644
+--- a/lib/libhfsuser/decmpfs.c
++++ b/lib/libhfsuser/decmpfs.c
+@@ -8,6 +8,10 @@
+ #include "hfsuser.h"
+ #include "decmpfs.h"
+ 
++#if HAVE_LZFSE
++#include "lzvn_decode_base.h"
++#endif
++
+ #include <inttypes.h>
+ #include <errno.h>
+ #include <pthread.h>
+@@ -92,14 +96,33 @@ int hfs_decmpfs_decompress(uint8_t type, unsigned char* decompressed_buf, size_t
+ 
+ #if HAVE_ZLIB
+ 	if(decmpfs_compression_zlib(type)) {
+-		unsigned long bytes_decoded = decompressed_buf_len;
+-		int inflate_ret = uncompress(decompressed_buf, &bytes_decoded, compressed_buf, compressed_buf_len);
+-		*bytes_read = bytes_decoded;
+-		return inflate_ret;
++		z_stream stream = {
++			.next_in = compressed_buf, .avail_in = compressed_buf_len,
++			.next_out = decompressed_buf, .avail_out = decompressed_buf_len
++		};
++		int inflate_ret = inflateInit(&stream);
++		if(inflate_ret != Z_OK)
++			return inflate_ret;
++		inflate_ret = inflate(&stream, Z_SYNC_FLUSH);
++		*bytes_read = stream.total_out;
++		inflateEnd(&stream);
++		// some files have streams without an end marker, which macOS accepts. callers check the size
++		return inflate_ret == Z_STREAM_END || inflate_ret == Z_OK || inflate_ret == Z_BUF_ERROR ? 0 : -EIO;
+ 	}
+ #endif
+ 
+-#if HAVE_LZVN
++#if HAVE_LZFSE
++	if(decmpfs_compression_lzvn(type)) {
++		// unlike lzvn_decode, this needs no spare room at the end of either buffer
++		lzvn_decoder_state state = {
++			.src = compressed_buf, .src_end = compressed_buf + compressed_buf_len,
++			.dst = decompressed_buf, .dst_begin = decompressed_buf, .dst_end = decompressed_buf + decompressed_buf_len
++		};
++		lzfse_lzvn_decode(&state);
++		*bytes_read = state.dst - decompressed_buf;
++		return 0;
++	}
++#elif HAVE_LZVN
+ 	if(decmpfs_compression_lzvn(type)) {
+ 		*bytes_read = lzvn_decode(decompressed_buf, decompressed_buf_len, compressed_buf, compressed_buf_len);
+ 		return 0;
+@@ -178,6 +201,10 @@ struct hfs_decmpfs_context* hfs_decmpfs_create_context(hfs_volume* vol, hfs_cnid
+ 			err = -1;
+ 			goto err;
+ 		}
++		if(ctx->buflen != ctx->header.logical_size) {
++			err = -EIO;
++			goto err;
++		}
+ 	}
+ 	else {
+ 		// resource fork
+@@ -321,6 +348,10 @@ static int decmpfs_read_rsrc(hfs_volume* vol, struct hfs_decmpfs_context* ctx, c
+ 			hfslib_readd_with_extents(vol,compressed_buf,&compressed_bytes_read,chunk_len,chunk_offset,ctx->extents,ctx->nextents,NULL);
+ 			if((ret = hfs_decmpfs_decompress(ctx->header.type, ctx->buf, ctx->buflen, compressed_buf, compressed_bytes_read, &bytes_read, NULL)))
+ 				break;
++			if(bytes_read != min(ctx->header.logical_size-i*CHUNK_SIZE,CHUNK_SIZE)) {
++				ret = -EIO;
++				break;
++			}
+ 			ctx->current_chunk = i;
+ 			ctx->current_chunk_len = bytes_read;
+ 		}
+diff --git a/src/hfstar.c b/src/hfstar.c
+index 8a333f3..8f21ad7 100755
+--- a/src/hfstar.c
++++ b/src/hfstar.c
+@@ -322,7 +322,8 @@ static void hfstar_write_entry(struct hfstar_archive_context* ctx, const char* p
+ 	bool file_hardlink = false, directory_hardlink = false;
+ 	if(rec->type == HFS_REC_FILE) {
+ 		// directory hard links are either resolved or converted to symbolic links
+-		if((directory_hardlink = rec->file.user_info.file_creator == HFS_MACS_CREATOR && rec->file.user_info.file_type == HFS_DIR_HARD_LINK_FILE_TYPE)) {
++		// Finder aliases to folders have the same type and creator, but not the flag
++		if((directory_hardlink = (rec->file.flags & HFS_HAS_LINK_CHAIN_MASK) && rec->file.user_info.file_creator == HFS_MACS_CREATOR && rec->file.user_info.file_type == HFS_DIR_HARD_LINK_FILE_TYPE)) {
+ 			if(ctx->symbolic_dir_links) {
+ 				hfs_cnid_t linked_cnid = rec->file.bsd.special.inode_num;
+ 				HASH_FIND(hash,ctx->dir_hardlink_map,&linked_cnid,sizeof(hfs_cnid_t),link);
+@@ -622,7 +623,9 @@ static void help(struct hfs_volume_config* cfg) {
+ }
+ 
+ int main(int argc, char* argv[]) {
+-	setlocale(LC_CTYPE, "UTF-8");
++	// macOS and the BSDs accept "UTF-8" alone, glibc and musl only a full locale name
++	if(!setlocale(LC_CTYPE, "UTF-8"))
++		setlocale(LC_CTYPE, "C.UTF-8");
+ 
+ 	const char* format = NULL,* filter = NULL,* options = NULL;
+ 

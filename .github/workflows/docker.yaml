@@ -1,0 +1,36 @@
+---
+name: Test AutoPkg in Docker
+
+on:
+  push:
+    branches:
+      - master
+      - dev
+    paths: &paths
+      - "**.py"
+      - ".dockerignore"
+      - ".github/workflows/docker.yaml"
+      - "Dockerfile"
+      - "Scripts/linux/**"
+      - "requirements.txt"
+  pull_request:
+    branches:
+      - dev*
+    paths: *paths
+
+jobs:
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v5
+
+      - name: Build image
+        run: docker build --tag autopkg .
+
+      - name: Run unittests
+        # The other workflow runs these without the programs for disk images.
+        run: docker run --rm --volume "$PWD:/repo:ro" --entrypoint python autopkg /repo/Scripts/run_tests.py
+
+      - name: Run integration recipe
+        run: docker run --rm autopkg run -vv /opt/autopkg/tests/Test-Recipes/AutopkgCore.test.recipe.yaml
