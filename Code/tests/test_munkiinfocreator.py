@@ -117,9 +117,7 @@ class TestMunkiInfoCreatorOffMacOS(unittest.TestCase):
         }
         self.assertEqual({k: info[k] for k in expected}, expected)
 
-    def test_disk_image_and_bad_package(self):
-        with self.assertRaisesRegex(ProcessorError, "only supported on macOS"):
-            self.run_processor(pkg_path="/repo/Test.dmg")
+    def test_missing_package(self):
         with self.assertRaisesRegex(ProcessorError, "creating pkginfo for"):
             self.run_processor(pkg_path="/missing/Test.pkg")
 

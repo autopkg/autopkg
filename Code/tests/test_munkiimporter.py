@@ -17,6 +17,7 @@
 import os
 import plistlib
 import shutil
+import subprocess
 import sys
 import unittest
 from copy import deepcopy
@@ -24,9 +25,12 @@ from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 from autopkglib import ProcessorError
+from autopkglib.munkiicons import IconError
 from autopkglib.MunkiImporter import MunkiImporter
 from autopkglib.munkirepolibs import fetch_repo_library
+from tests.test_applefmt_dmg import has_7zip
 
+REAL_POPEN = subprocess.Popen
 _munki_importer_mod = sys.modules["autopkglib.MunkiImporter"]
 
 
@@ -674,42 +678,87 @@ class TestMunkiImporterLinux(unittest.TestCase):
                     {"MUNKI_REPO_PLUGIN": "FileRepo", "force_munki_repo_lib": False}
                 )
 
-    def test_linux_dmg_raises(self):
-        dmg = os.path.join(self.tmp_dir.name, "Comp-1.0.dmg")
-        shutil.copy(COMPONENT_PKG, dmg)
+    def test_linux_unsupported_items_raise(self):
         bundle = os.path.join(self.tmp_dir.name, "Bundle.pkg")
         os.makedirs(os.path.join(bundle, "Contents"))
         not_xar = os.path.join(self.tmp_dir.name, "NotXar.pkg")
         with open(not_xar, "wb") as fh:
             fh.write(b"not a xar archive")
-        for path in (
-            dmg,
-            bundle,
-            not_xar,
-            os.path.join(self.tmp_dir.name, "Missing.pkg"),
+        missing = os.path.join(self.tmp_dir.name, "Missing.pkg")
+        for path, reason in (
+            (bundle, "only supported on macOS"),
+            (not_xar, "Cannot read"),
+            (missing, "There is no file"),
         ):
             with self.subTest(path=os.path.basename(path)):
                 self.processor.env["pkg_path"] = path
-                with self.assertRaises(ProcessorError) as ctx:
+                with self.assertRaisesRegex(ProcessorError, reason):
                     self.processor.main()
-                self.assertIn("macOS", str(ctx.exception))
         self.assertEqual(os.listdir(os.path.join(self.munki_repo, "pkgs")), [])
 
-    def test_linux_appname_or_extra_options_raise(self):
-        cases = {
-            "munkiimport_appname": "Comp.app",
-            "additional_makepkginfo_options": ["--unattended_install"],
-            "uninstaller_pkg_path": self.pkg_path,
-        }
-        for key, value in cases.items():
-            with self.subTest(key=key):
-                self.processor.env[key] = value
-                with self.assertRaises(ProcessorError) as ctx:
+    def test_linux_options(self):
+        self.processor.env["additional_makepkginfo_options"] = [
+            "--unattended_install",
+            "--requires=Other",
+        ]
+        self.processor.main()
+        pkginfo = self.read_plist(self.processor.env["pkginfo_repo_path"])
+        self.assertIs(pkginfo["unattended_install"], True)
+        self.assertEqual(pkginfo["requires"], ["Other"])
+
+    def test_linux_unknown_option_raises(self):
+        self.processor.env["additional_makepkginfo_options"] = ["--nonsense"]
+        with self.assertRaisesRegex(ProcessorError, "'--nonsense' is unknown"):
+            self.processor.main()
+
+    def test_linux_uninstaller(self):
+        uninstaller = os.path.join(self.tmp_dir.name, "Uninstall.pkg")
+        shutil.copy(COMPONENT_PKG, uninstaller)
+        self.processor.env["uninstaller_pkg_path"] = uninstaller
+        self.processor.main()
+        pkginfo = self.read_plist(self.processor.env["pkginfo_repo_path"])
+        self.assertEqual(pkginfo["uninstall_method"], "uninstall_package")
+        self.assertEqual(
+            pkginfo["uninstaller_item_location"], "apps/comp/Uninstall-1.0.pkg"
+        )
+        self.assertEqual(
+            pkginfo["uninstaller_item_hash"], pkginfo["installer_item_hash"]
+        )
+
+    def test_linux_unsafe_name_raises(self):
+        for name, is_safe in (("../../x", False), ("x", True)):
+            self.processor.env["additional_makepkginfo_options"] = ["--name", name]
+            with self.subTest(name=name):
+                if is_safe:
                     self.processor.main()
-                self.assertIn(key, str(ctx.exception))
-                self.assertIn("macOS", str(ctx.exception))
-                del self.processor.env[key]
-        self.assertEqual(os.listdir(os.path.join(self.munki_repo, "pkgs")), [])
+                else:
+                    with self.assertRaisesRegex(ProcessorError, "file name"):
+                        self.processor.main()
+        # A name in the recipe's pkginfo replaces it, so that is the one that counts.
+        self.processor.env["additional_makepkginfo_options"] = ["--name", "a/b"]
+        self.processor.env["pkginfo"] = {"name": "Comp"}
+        self.processor.env["force_munkiimport"] = True
+        self.processor.env["pkg_path"] = self.pkg_path
+        self.processor.main()
+        self.assertEqual(self.processor.env["munki_info"]["name"], "Comp")
+
+    @unittest.skipIf(sys.platform == "win32", "Disk images need macOS or Linux")
+    @unittest.skipUnless(has_7zip(), "Requires 7-Zip 25.01 or later")
+    def test_linux_disk_image(self):
+        self.popen.side_effect = REAL_POPEN
+        image = os.path.join(self.tmp_dir.name, "Apps.dmg")
+        shutil.copy(os.path.join(FIXTURES, "munkipkginfo", "apps.dmg"), image)
+        cache = os.path.join(self.tmp_dir.name, "cache")
+        os.mkdir(cache)
+        self.processor.env.update(
+            pkg_path=image, munkiimport_appname="Zed.app", RECIPE_CACHE_DIR=cache
+        )
+        self.processor.main()
+        pkginfo = self.read_plist(self.processor.env["pkginfo_repo_path"])
+        self.assertEqual(pkginfo["installs"][0]["path"], "/Applications/Zed.app")
+        self.assertEqual(pkginfo["installer_type"], "copy_from_dmg")
+        self.assertEqual(pkginfo["installer_item_location"], "apps/comp/Apps-2.7.dmg")
+        self.assertEqual(os.listdir(cache), [])
 
     def test_linux_pkgname_is_accepted(self):
         self.processor.env["munkiimport_pkgname"] = "Other"
@@ -718,16 +767,38 @@ class TestMunkiImporterLinux(unittest.TestCase):
         pkginfo = self.read_plist(self.processor.env["pkginfo_repo_path"])
         self.assertEqual(pkginfo["name"], "Comp")
 
-    def test_linux_extract_icon_warns_and_skips(self):
+    def extract_icon(self, **result: object) -> str:
+        """Import with a made-up icon or error, and return what was logged."""
         self.processor.env["extract_icon"] = True
-        with patch.object(
-            _munki_importer_mod, "MunkiLib", side_effect=AssertionError("MunkiLib")
+        with (
+            patch("autopkglib.munkiicons.extract_icon", **result) as self.extracted,
+            patch.object(self.processor, "output") as output,
         ):
-            with patch.object(self.processor, "output") as output:
-                self.processor.main()
-        messages = " ".join(str(call.args[0]) for call in output.call_args_list)
-        self.assertIn("WARNING", messages)
-        self.assertIn("extract_icon", messages)
+            self.processor.main()
+        return " ".join(str(call.args[0]) for call in output.call_args_list)
+
+    def test_linux_icon(self):
+        self.extract_icon(return_value=b"image")
+        path = os.path.join(self.munki_repo, "icons", "Comp.png")
+        self.assertEqual(self.processor.env["icon_repo_path"], path)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"image")
+        data = self.processor.env["munki_importer_summary_result"]["data"]
+        self.assertEqual(data["icon_repo_path"], "Comp.png")
+
+    def test_linux_icon_that_is_there_already(self):
+        os.mkdir(os.path.join(self.munki_repo, "icons"))
+        path = os.path.join(self.munki_repo, "icons", "Other.png")
+        with open(path, "wb") as f:
+            f.write(b"old")
+        self.processor.env["pkginfo"]["icon_name"] = "Other"
+        self.extract_icon(return_value=b"image")
+        self.extracted.assert_not_called()
+        self.assertEqual(self.processor.env["icon_repo_path"], path)
+
+    def test_linux_icon_that_cannot_be_used(self):
+        logged = self.extract_icon(side_effect=IconError("a reason"))
+        self.assertIn("WARNING: Not importing an icon: a reason", logged)
         self.assertEqual(self.processor.env["icon_repo_path"], "")
         self.assertTrue(self.processor.env["munki_repo_changed"])
         self.assertFalse(os.path.exists(os.path.join(self.munki_repo, "icons")))

@@ -14,16 +14,20 @@ import hashlib
 import os
 import plistlib
 import shutil
+import sys
 import tempfile
 import threading
 import unittest
 import zipfile
+from contextlib import nullcontext
 from unittest import mock
 from xml.sax.saxutils import quoteattr
 
 from autopkglib import munkipkginfo
+from autopkglib.applefmt.dmg import Volume
 from autopkglib.applefmt.xar import XarWriter
-from autopkglib.munkipkginfo import PkginfoError, pkginfo_for_flat_package
+from autopkglib.munkipkginfo import PkginfoError, make_pkginfo
+from tests.test_applefmt_dmg import has_7zip
 
 HERE = os.path.dirname(__file__)
 APPLEFMT = os.path.join(HERE, "fixtures", "applefmt")
@@ -115,22 +119,22 @@ class PackageBuilder:
 
 class TestGolden(unittest.TestCase):
     def test_component_pkginfo_matches_makepkginfo(self):
-        result = pkginfo_for_flat_package(COMPONENT)
+        result = make_pkginfo(COMPONENT)
         self.assertEqual(without_metadata(result), golden("component.plist"))
 
     def test_product_pkginfo_matches_makepkginfo(self):
-        result = pkginfo_for_flat_package(PRODUCT)
+        result = make_pkginfo(PRODUCT)
         self.assertEqual(without_metadata(result), golden("product.plist"))
 
     def test_pkgname_does_not_change_a_flat_package(self):
         # makepkginfo's --pkgname only picks a package inside a disk image.
-        result = pkginfo_for_flat_package(COMPONENT, pkgname="Other")
+        result = make_pkginfo(COMPONENT, ["--pkgname", "Other"])
         self.assertEqual(result["name"], "component")
         self.assertEqual(without_metadata(result), golden("component.plist"))
 
     def test_metadata_present(self):
         before = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
-        metadata = pkginfo_for_flat_package(COMPONENT)["_metadata"]
+        metadata = make_pkginfo(COMPONENT)["_metadata"]
         self.assertEqual(
             set(metadata),
             {"created_by", "creation_date", "munki_version", "os_version"},
@@ -153,8 +157,6 @@ class TestGolden(unittest.TestCase):
         zipped = os.path.join(tmp, "Zipped.pkg")
         with zipfile.ZipFile(zipped, "w") as zf:
             zf.writestr("PackageInfo", "<pkg-info/>")
-        dmg = os.path.join(tmp, "Image.dmg")
-        shutil.copy(COMPONENT, dmg)
         zip_name = os.path.join(tmp, "Archive.zip")
         shutil.copy(COMPONENT, zip_name)
         missing = os.path.join(tmp, "Missing.pkg")
@@ -164,21 +166,20 @@ class TestGolden(unittest.TestCase):
         mpkg = os.path.join(tmp, "Flat.mpkg")
         shutil.copy(COMPONENT, mpkg)
         cases = {
-            bundle: "is not a flat package file",
+            bundle: "is a bundle-style package",
             zipped: "Cannot read .*Zipped.pkg",
-            dmg: "is not a .pkg file",
-            zip_name: "is not a .pkg file",
-            missing: "is not a flat package file",
-            upper: "is not a .pkg file",
-            mpkg: "is not a .pkg file",
+            zip_name: "is not a package or a disk image",
+            missing: "There is no file at",
+            upper: "is not a .pkg or .mpkg file",
+            mpkg: "has no Distribution",
         }
         for path, message in cases.items():
             with self.subTest(path=os.path.basename(path)):
                 with self.assertRaisesRegex(PkginfoError, message):
-                    pkginfo_for_flat_package(path)
+                    make_pkginfo(path)
 
     def test_hash_and_size_come_from_the_file(self):
-        result = pkginfo_for_flat_package(PRODUCT)
+        result = make_pkginfo(PRODUCT)
         with open(PRODUCT, "rb") as fh:
             digest = hashlib.sha256(fh.read()).hexdigest()
         self.assertEqual(result["installer_item_hash"], digest)
@@ -186,6 +187,120 @@ class TestGolden(unittest.TestCase):
             result["installer_item_size"], os.path.getsize(PRODUCT) // 1024
         )
         self.assertEqual(result["installer_item_location"], "product.pkg")
+
+
+@unittest.skipIf(sys.platform == "win32", "Disk images need macOS or Linux")
+class TestSameAsMakepkginfo(unittest.TestCase):
+    """The arguments in cases.plist give what makepkginfo gave for them."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="munkipkginfo_")
+        self.addCleanup(shutil.rmtree, self.folder)
+        for folder in (GOLDEN, APPLEFMT):
+            for name in os.listdir(folder):
+                if name.endswith((".dmg", ".pkg")):
+                    shutil.copy(os.path.join(folder, name), self.folder)
+        self.golden = golden("cases.plist")
+        with open(os.path.join(self.folder, "script.sh"), "w", newline="") as f:
+            f.write(self.golden["script"])
+
+    def check(self, *, with_images: bool) -> None:
+        checked = 0
+        for case in self.golden["cases"]:
+            if case["arguments"][0].endswith(".dmg") != with_images:
+                continue
+            checked += 1
+            arguments = [a.replace("FILES", self.folder) for a in case["arguments"]]
+            with self.subTest(arguments=case["arguments"]):
+                if "pkginfo" not in case:
+                    with self.assertRaises(PkginfoError):
+                        make_pkginfo(arguments[0], arguments[1:], self.folder)
+                    continue
+                pkginfo = make_pkginfo(arguments[0], arguments[1:], self.folder)
+                # Compare what ends up in the file, with its types.
+                pkginfo = plistlib.loads(plistlib.dumps(without_metadata(pkginfo)))
+                self.assertEqual(pkginfo, case["pkginfo"])
+        self.assertGreater(checked, 30)
+
+    def test_packages(self):
+        self.check(with_images=False)
+
+    @unittest.skipUnless(has_7zip(), "Requires 7-Zip 25.01 or later")
+    def test_disk_images(self):
+        self.check(with_images=True)
+
+
+@unittest.skipIf(sys.platform == "win32", "Disk images need macOS or Linux")
+class TestVolumes(unittest.TestCase):
+    """What is on a disk image, without needing 7-Zip."""
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp(prefix="munkipkginfo_")
+        self.addCleanup(shutil.rmtree, self.folder)
+        self.image = os.path.join(self.folder, "Image.dmg")
+        self.volume = os.path.join(self.folder, "volume")
+        os.mkdir(self.volume)
+
+    def make(self, *arguments: str, trailer: bytes = b"koly") -> dict:
+        with open(self.image, "wb") as f:
+            f.write(bytes(1024) + trailer.ljust(512, b"\0"))
+        self.logged: list[str] = []
+        volume = Volume(self.volume, sorted(os.listdir(self.volume)))
+        with mock.patch.object(
+            munkipkginfo, "unpacked_image", return_value=nullcontext(volume)
+        ):
+            return make_pkginfo(self.image, arguments, log=self.logged.append)
+
+    def test_writable_image_has_no_hash(self):
+        os.mkdir(os.path.join(self.volume, "A.app"))
+        self.assertEqual(len(self.make()["installer_item_hash"]), 64)
+        self.assertEqual(self.logged, [])
+        self.assertEqual(self.make(trailer=b"")["installer_item_hash"], "N/A")
+        self.assertIn("writable", self.logged[0])
+
+    def test_item_that_is_not_there(self):
+        # makepkginfo makes a pkginfo that cannot be installed.
+        for arguments in (("-i", "A.app"), ("-p", "A.pkg"), ("-p", "A.app")):
+            with self.subTest(arguments=arguments):
+                with self.assertRaisesRegex(PkginfoError, "There is no|not a package"):
+                    self.make(*arguments)
+
+    def test_item_outside_the_image(self):
+        os.mkdir(os.path.join(self.folder, "A.app"))
+        with self.assertRaisesRegex(PkginfoError, "not a valid path"):
+            self.make("-i", "../A.app")
+        with self.assertRaisesRegex(PkginfoError, "There is no"):
+            self.make("-i", os.path.join(self.folder, "A.app"))
+
+    def test_macos_only_items(self):
+        os.makedirs(os.path.join(self.volume, "A.pkg", "Contents"))
+        with self.assertRaisesRegex(PkginfoError, "only supported on macOS"):
+            self.make()
+        resources = os.path.join(self.volume, "Install.app/Contents/Resources")
+        os.makedirs(resources)
+        with open(os.path.join(resources, "startosinstall"), "w"):
+            pass
+        with self.assertRaisesRegex(PkginfoError, "needs macOS"):
+            self.make("-i", "Install.app")
+
+    def test_windows(self):
+        with mock.patch.object(munkipkginfo, "is_windows", return_value=True):
+            with self.assertRaisesRegex(PkginfoError, "macOS and Linux"):
+                self.make()
+
+    def test_nothing_to_find_an_installed_item_with(self):
+        with zipfile.ZipFile(self.image, "w"):
+            pass
+        os.mkdir(os.path.join(self.volume, "A.app"))
+        self.make()
+        self.assertEqual(self.logged, [])
+        with mock.patch.object(
+            munkipkginfo,
+            "_pkginfo_from_volume",
+            return_value={"name": "A", "version": "1"},
+        ):
+            self.make()
+        self.assertIn("nothing that tells Munki", self.logged[0])
 
 
 class TestCraftedPackages(unittest.TestCase):
@@ -211,7 +326,7 @@ class TestCraftedPackages(unittest.TestCase):
                     f"postinstall-action={quoteattr(action)}".encode(),
                 )
                 path = self.build.component(f"comp-{action}-{len(action)}.pkg", info)
-                result = pkginfo_for_flat_package(path)
+                result = make_pkginfo(path)
                 self.assertEqual(result.get("RestartAction"), expected)
 
     def test_product_on_conclusion(self):
@@ -267,7 +382,7 @@ class TestCraftedPackages(unittest.TestCase):
                 path = self.build.two_ref_product(
                     f"p{index}.pkg", c1=c1, ref1=ref1, ref2=ref2
                 )
-                result = pkginfo_for_flat_package(path)
+                result = make_pkginfo(path)
                 self.assertEqual(result.get("RestartAction"), expected)
 
     def test_product_on_conclusion_on_a_ref_outside_choices(self):
@@ -286,16 +401,14 @@ class TestCraftedPackages(unittest.TestCase):
                 ("base2.pkg", package_info("com.example.rs2", "3.0")),
             ],
         )
-        self.assertEqual(
-            pkginfo_for_flat_package(path)["RestartAction"], "RequireRestart"
-        )
+        self.assertEqual(make_pkginfo(path)["RestartAction"], "RequireRestart")
 
     def test_product_ignores_component_postinstall_action(self):
         info = package_info("com.example.rs", "2.0").replace(
             b'postinstall-action="none"', b'postinstall-action="restart"'
         )
         path = self.build.two_ref_product("embedded-restart.pkg", info1=info)
-        self.assertNotIn("RestartAction", pkginfo_for_flat_package(path))
+        self.assertNotIn("RestartAction", make_pkginfo(path))
 
     def test_receipts_follow_xar_tool_order(self):
         """
@@ -304,7 +417,7 @@ class TestCraftedPackages(unittest.TestCase):
         For productbuild's pvf-mac.pkg (TOC order Distribution, MXFPlugIns.pkg, ProVideoFormats.pkg) and the Linux-built CLT product it listed the receipts in the reverse of the TOC order.
         """
         path = self.build.two_ref_product("order.pkg")
-        receipts = pkginfo_for_flat_package(path)["receipts"]
+        receipts = make_pkginfo(path)["receipts"]
         self.assertEqual(
             [r["packageid"] for r in receipts], ["com.example.rs2", "com.example.rs"]
         )
@@ -313,9 +426,7 @@ class TestCraftedPackages(unittest.TestCase):
         info = package_info(
             "com.example.minos", "0.9", extra='minimumSystemVersion="12.0"'
         )
-        result = pkginfo_for_flat_package(
-            self.build.component("m-comp-minos.pkg", info)
-        )
+        result = make_pkginfo(self.build.component("m-comp-minos.pkg", info))
         self.assertEqual(
             result["receipts"],
             [
@@ -334,9 +445,7 @@ class TestCraftedPackages(unittest.TestCase):
 
     def test_payload_free_component(self):
         info = package_info("com.example.nopay", "4.0", payload=False)
-        result = pkginfo_for_flat_package(
-            self.build.component("m-comp-nopay.pkg", info)
-        )
+        result = make_pkginfo(self.build.component("m-comp-nopay.pkg", info))
         self.assertEqual(
             without_metadata(result).keys()
             - {"installer_item_hash", "installer_item_size"},
@@ -346,7 +455,7 @@ class TestCraftedPackages(unittest.TestCase):
 
     def test_version_zero_component(self):
         info = package_info("com.example.zero", "0")
-        result = pkginfo_for_flat_package(self.build.component("m-comp-zero.pkg", info))
+        result = make_pkginfo(self.build.component("m-comp-zero.pkg", info))
         self.assertEqual(result["version"], "0")
         self.assertEqual(
             result["receipts"],
@@ -373,7 +482,7 @@ class TestCraftedPackages(unittest.TestCase):
                 ("b.pkg", package_info("com.example.nopay", "4.0", payload=False)),
             ],
         )
-        result = pkginfo_for_flat_package(path)
+        result = make_pkginfo(path)
         self.assertEqual(result["version"], "0.9")
         self.assertEqual(result["minimum_os_version"], "12.0")
         self.assertEqual(
@@ -410,7 +519,7 @@ class TestCraftedPackages(unittest.TestCase):
                 )
             ],
         )
-        result = pkginfo_for_flat_package(path)
+        result = make_pkginfo(path)
         self.assertEqual(result["version"], "7.1")
         self.assertEqual(result["minimum_os_version"], "11.0.1")
 
@@ -434,7 +543,7 @@ class TestCraftedPackages(unittest.TestCase):
             dist,
             [("c.pkg", package_info("com.example.nopay", "4.0", payload=False))],
         )
-        result = pkginfo_for_flat_package(path)
+        result = make_pkginfo(path)
         self.assertEqual(
             result["receipts"],
             [
@@ -465,44 +574,44 @@ class TestCraftedPackages(unittest.TestCase):
         for filename, expected in cases.items():
             with self.subTest(filename=filename):
                 path = self.build.component(filename, info)
-                self.assertEqual(pkginfo_for_flat_package(path)["name"], expected)
+                self.assertEqual(make_pkginfo(path)["name"], expected)
 
     def test_malformed_xml_raises(self):
         path = self.build.component("bad.pkg", b"<pkg-info identifier='x'")
         with self.assertRaisesRegex(PkginfoError, "Cannot parse PackageInfo in"):
-            pkginfo_for_flat_package(path)
+            make_pkginfo(path)
         dist = b"<installer-gui-script>"
         path = self.build.product("bad-dist.pkg", dist, [])
         with self.assertRaisesRegex(PkginfoError, "Cannot parse Distribution in"):
-            pkginfo_for_flat_package(path)
+            make_pkginfo(path)
 
     def test_doctype_raises(self):
         info = b'<?xml version="1.0"?>\n<!DOCTYPE x [<!ENTITY e "v">]>\n<pkg-info identifier="&e;" version="1"><payload installKBytes="1"/></pkg-info>'
         path = self.build.component("doctype.pkg", info)
         with self.assertRaisesRegex(PkginfoError, "must not declare a DOCTYPE"):
-            pkginfo_for_flat_package(path)
+            make_pkginfo(path)
 
     def test_package_without_package_info_or_distribution_raises(self):
         path = os.path.join(self.build.dir, "empty.pkg")
         with XarWriter(path) as writer:
             writer.add_bytes("Payload", b"payload")
         with self.assertRaisesRegex(PkginfoError, "has no Distribution or PackageInfo"):
-            pkginfo_for_flat_package(path)
+            make_pkginfo(path)
 
     def test_oversized_member_raises(self):
         path = self.build.component("big.pkg", package_info("com.example.big", "1.0"))
         with mock.patch.object(munkipkginfo, "MAX_METADATA_SIZE", 10):
             with self.assertRaisesRegex(PkginfoError, "PackageInfo in .* is too large"):
-                pkginfo_for_flat_package(path)
+                make_pkginfo(path)
 
     def test_member_just_over_the_metadata_cap_raises(self):
         info = package_info("com.example.big", "1.0")
         padding = munkipkginfo.MAX_METADATA_SIZE + 1 - len(info)
         at_cap = self.build.component("at-cap.pkg", info + b" " * (padding - 1))
-        self.assertEqual(pkginfo_for_flat_package(at_cap)["version"], "1.0")
+        self.assertEqual(make_pkginfo(at_cap)["version"], "1.0")
         over_cap = self.build.component("over-cap.pkg", info + b" " * padding)
         with self.assertRaisesRegex(PkginfoError, "too large"):
-            pkginfo_for_flat_package(over_cap)
+            make_pkginfo(over_cap)
 
     def test_restart_action_and_receipt_use_the_same_pkg_info(self):
         # The receipt comes from the first pkg-info with an identifier and a version, so the restart action does too.
@@ -511,7 +620,7 @@ class TestCraftedPackages(unittest.TestCase):
     <pkg-info postinstall-action="restart"/>
     <pkg-info identifier="com.example.second" version="2.0" postinstall-action="logout"><payload installKBytes="3"/></pkg-info>
 </wrapper>"""
-        result = pkginfo_for_flat_package(self.build.component("nested.pkg", info))
+        result = make_pkginfo(self.build.component("nested.pkg", info))
         self.assertEqual(
             result["receipts"],
             [
@@ -529,7 +638,7 @@ class TestCraftedPackages(unittest.TestCase):
         with self.assertRaisesRegex(
             PkginfoError, "no <pkg-info> element with an identifier and a version"
         ):
-            pkginfo_for_flat_package(self.build.component("no-version.pkg", no_usable))
+            make_pkginfo(self.build.component("no-version.pkg", no_usable))
 
     def test_unsafe_version_raises(self):
         for version in ("../../etc", "1.0/x", "..", ".", " .. "):
@@ -543,12 +652,23 @@ class TestCraftedPackages(unittest.TestCase):
                     dist,
                     [("comp.pkg", package_info("com.example.rs", "2.0"))],
                 )
+                pkginfo = make_pkginfo(path)
                 with self.assertRaisesRegex(PkginfoError, "file name"):
-                    pkginfo_for_flat_package(path)
+                    munkipkginfo.check_file_name(pkginfo)
         # A NUL cannot appear in XML, so check the rule directly.
         with self.assertRaisesRegex(PkginfoError, "cannot be used in a file name"):
-            munkipkginfo._check_version("1\x00")
-        munkipkginfo._check_version("1.0.2")
+            munkipkginfo.check_file_name({"version": "1\x00"})
+        with self.assertRaisesRegex(PkginfoError, "cannot be used in a file name"):
+            munkipkginfo.check_file_name({"version": "1\\..\\x"})
+        munkipkginfo.check_file_name({"name": "a", "version": "1.0.2"})
+
+    def test_script_with_a_byte_order_mark(self):
+        path = self.build.component("script.pkg", package_info("com.example.s", "1"))
+        script = os.path.join(os.path.dirname(path), "script")
+        with open(script, "wb") as f:
+            f.write(b"\xef\xbb\xbf#!/bin/sh\r\n")
+        pkginfo = make_pkginfo(path, ["--postinstall_script", script])
+        self.assertEqual(pkginfo["postinstall_script"], "#!/bin/sh\r\n")
 
     def test_info_plist_that_cannot_be_read(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -564,7 +684,7 @@ class TestCraftedPackages(unittest.TestCase):
             munkipkginfo, "_package_info", side_effect=RuntimeError("boom")
         ):
             with self.assertRaisesRegex(PkginfoError, "boom"):
-                pkginfo_for_flat_package(COMPONENT)
+                make_pkginfo(COMPONENT)
 
 
 class TestLongNumbers(unittest.TestCase):
@@ -597,7 +717,7 @@ class TestLongNumbers(unittest.TestCase):
 
     def test_long_install_kbytes_end_to_end(self):
         info = package_info("com.example.long", "1.0", kbytes=self.LONG)
-        result = pkginfo_for_flat_package(self.build.component("long-kbytes.pkg", info))
+        result = make_pkginfo(self.build.component("long-kbytes.pkg", info))
         # Swift's Int() gives nil, so the receipt has no size and is dropped as payload-free.
         self.assertNotIn("receipts", result)
         self.assertNotIn("installed_size", result)
@@ -609,12 +729,12 @@ class TestLongNumbers(unittest.TestCase):
         with self.assertRaisesRegex(
             PkginfoError, "<pkg-info> version is longer than 256 characters"
         ):
-            pkginfo_for_flat_package(self.build.component("long-version.pkg", info))
+            make_pkginfo(self.build.component("long-version.pkg", info))
 
     def test_version_at_the_length_limit_is_kept(self):
         version = "1." + "2" * (munkipkginfo.MAX_VERSION_LENGTH - 2)
         info = package_info("com.example.long", version)
-        result = pkginfo_for_flat_package(self.build.component("limit.pkg", info))
+        result = make_pkginfo(self.build.component("limit.pkg", info))
         self.assertEqual(result["version"], version)
 
     def test_zeros_then_junk_is_linear(self):
@@ -624,7 +744,7 @@ class TestLongNumbers(unittest.TestCase):
         self.assertEqual(outcome, {"value": None})
         info = package_info("com.example.zeros", "1.0", kbytes=value)
         path = self.build.component("zeros.pkg", info)
-        outcome = run_with_timeout(self, lambda: pkginfo_for_flat_package(path))
+        outcome = run_with_timeout(self, lambda: make_pkginfo(path))
         self.assertNotIn("receipts", outcome["value"])
         self.assertEqual(munkipkginfo._swift_int("0" * 1000 + "7"), 7)
         self.assertEqual(munkipkginfo._swift_int("-000"), 0)
@@ -684,9 +804,7 @@ class TestLongNumbers(unittest.TestCase):
         for name, (message, make) in cases.items():
             with self.subTest(case=name):
                 path = make()
-                outcome = run_with_timeout(
-                    self, lambda path=path: pkginfo_for_flat_package(path)
-                )
+                outcome = run_with_timeout(self, lambda path=path: make_pkginfo(path))
                 self.assertIsInstance(outcome.get("error"), PkginfoError)
                 self.assertRegex(
                     str(outcome["error"]), f"{message} is longer than 256 characters"
@@ -706,7 +824,7 @@ def run_with_timeout(test, func, timeout=20):
     thread = threading.Thread(target=target, daemon=True)
     thread.start()
     thread.join(timeout)
-    test.assertFalse(thread.is_alive(), "pkginfo_for_flat_package did not finish")
+    test.assertFalse(thread.is_alive(), "make_pkginfo did not finish")
     return outcome
 
 
@@ -735,7 +853,7 @@ class TestHostileArchives(unittest.TestCase):
         return path
 
     def assert_rejected(self, path, message):
-        outcome = run_with_timeout(self, lambda: pkginfo_for_flat_package(path))
+        outcome = run_with_timeout(self, lambda: make_pkginfo(path))
         self.assertNotIn("value", outcome)
         self.assertIsInstance(outcome.get("error"), PkginfoError)
         self.assertRegex(str(outcome["error"]), message)
@@ -779,9 +897,7 @@ class TestMakepkginfoCorpus(unittest.TestCase):
             with self.subTest(package=name):
                 with open(os.path.join(CORPUS, name[:-4] + ".plist"), "rb") as fh:
                     expected = without_metadata(plistlib.load(fh))
-                result = without_metadata(
-                    pkginfo_for_flat_package(os.path.join(CORPUS, name))
-                )
+                result = without_metadata(make_pkginfo(os.path.join(CORPUS, name)))
                 if (
                     result.get("receipts") != expected.get("receipts")
                     and name in UNORDERED_RECEIPTS

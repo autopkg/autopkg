@@ -92,7 +92,7 @@ class MunkiImporter(Processor):
             "required": False,
             "description": (
                 "If not empty, attempt to extract and import an icon from the installer item. "
-                "Munki must be installed and available at MUNKILIB_DIR."
+                "On macOS, Munki must be installed and available at MUNKILIB_DIR."
             ),
         },
         "force_munkiimport": {
@@ -292,41 +292,52 @@ class MunkiImporter(Processor):
         if self.env.get("force_munki_repo_lib"):
             raise ProcessorError(f"force_munki_repo_lib {MACOS_ONLY}.")
 
-    def _flat_package_pkginfo(self) -> dict:
-        """Build the pkginfo in Python, for a flat package only."""
-        self._require_file_repo()
-        for key in (
-            "munkiimport_appname",
-            "additional_makepkginfo_options",
-            "uninstaller_pkg_path",
-        ):
-            if self.env.get(key):
-                raise ProcessorError(f"{key} {MACOS_ONLY}.")
-        pkg_path = self.env["pkg_path"]
-        if not (pkg_path.endswith(".pkg") and os.path.isfile(pkg_path)):
-            raise ProcessorError(
-                f"Importing {pkg_path} {MACOS_ONLY}. On this platform only a "
-                "flat .pkg file can be imported."
-            )
+    def _python_pkginfo(self, arguments: list[str]) -> dict:
+        """Build the pkginfo without Munki's tools."""
         from autopkglib import munkipkginfo
 
         try:
-            return munkipkginfo.pkginfo_for_flat_package(
-                pkg_path, self.env.get("munkiimport_pkgname")
+            pkginfo = munkipkginfo.make_pkginfo(
+                self.env["pkg_path"],
+                arguments,
+                folder=self.env.get("RECIPE_CACHE_DIR"),
+                log=lambda message: self.output(f"WARNING: {message}"),
             )
+            # Nothing else checks the names that end up in the repo's file names.
+            munkipkginfo.check_file_name({**pkginfo, **self.env.get("pkginfo", {})})
         except munkipkginfo.PkginfoError as err:
             raise ProcessorError(
-                f"creating pkginfo for {pkg_path} failed: {err}. Importing "
-                f"anything but a flat package {MACOS_ONLY}."
+                f"creating pkginfo for {self.env['pkg_path']} failed: {err}"
             ) from err
+        return pkginfo
+
+    def _python_icon(self, munki_repo: str, pkginfo: dict) -> str | None:
+        """Put the item's icon in the repo without Munki's tools, or return None."""
+        from autopkglib import munkiicons
+
+        folder = os.path.join(munki_repo, "icons")
+        name = pkginfo.get("icon_name") or pkginfo["name"]
+        if not os.path.splitext(name)[1]:
+            name += ".png"
+        if os.path.exists(os.path.join(folder, name)):
+            return os.path.join(folder, name)
+        icon_path = os.path.join(folder, f"{pkginfo['name']}.png")
+        try:
+            icon = munkiicons.extract_icon(
+                self.env["pkg_path"], pkginfo, self.env.get("RECIPE_CACHE_DIR")
+            )
+            os.makedirs(folder, exist_ok=True)
+            with open(icon_path, "wb") as f:
+                f.write(icon)
+        except (munkiicons.IconError, OSError) as err:
+            self.output(f"WARNING: Not importing an icon: {err}")
+            return None
+        return icon_path
 
     def make_pkginfo(self) -> dict:
         """Return the pkginfo for pkg_path, as makepkginfo prints it."""
-        if sys.platform != "darwin":
-            return self._flat_package_pkginfo()
-
         # Generate arguments for makepkginfo.
-        args = ["/usr/local/munki/makepkginfo", self.env["pkg_path"]]
+        args = []
         if self.env.get("munkiimport_pkgname"):
             args.extend(["--pkgname", self.env["munkiimport_pkgname"]])
         if self.env.get("munkiimport_appname"):
@@ -337,6 +348,9 @@ class MunkiImporter(Processor):
             args.extend(["--uninstallerpkg", self.env["uninstaller_pkg_path"]])
         if self.env.get("additional_makepkginfo_options"):
             args.extend(self.env["additional_makepkginfo_options"])
+        if sys.platform != "darwin":
+            return self._python_pkginfo(args)
+        args = ["/usr/local/munki/makepkginfo", self.env["pkg_path"], *args]
 
         # Call makepkginfo.
         try:
@@ -468,13 +482,15 @@ class MunkiImporter(Processor):
             uninstall_path = library.copy_pkg_to_repo(
                 pkginfo, self.env.get("uninstaller_pkg_path")
             )
-            pkginfo["uninstaller_item_location"] = uninstall_path.partition("pkgs/")[2]
+            pkginfo["uninstaller_item_location"] = uninstall_path.replace(
+                os.sep, "/"
+            ).partition("pkgs/")[2]
             pkginfo["uninstallable"] = True
 
         # import icon
         icon_path = None
         if self.env.get("extract_icon") and sys.platform != "darwin":
-            self.output(f"WARNING: extract_icon {MACOS_ONLY}; not importing an icon.")
+            icon_path = self._python_icon(library.munki_repo, pkginfo)
         elif self.env.get("extract_icon"):
             # munki library is needed to extract and import icons
             if isinstance(library, MunkiLib):
