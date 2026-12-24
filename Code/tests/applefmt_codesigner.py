@@ -14,6 +14,7 @@ from asn1crypto import cms as asn1_cms
 from asn1crypto import core as asn1_core
 from asn1crypto import x509 as asn1_x509
 from autopkglib import match_path_case
+from autopkglib.applefmt.appledouble import write_appledouble
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
@@ -37,6 +38,14 @@ RULES = {
 }
 _HASHES = {1: "sha1", 2: "sha256", 3: "sha256", 4: "sha384"}
 _LENGTHS = {1: 20, 2: 32, 3: 20, 4: 48}
+
+
+SIGNATURE_FILES = {
+    0: "CodeDirectory",
+    2: "CodeRequirements",
+    0x1000: "CodeRequirements-1",
+    0x10000: "CodeSignature",
+}
 
 
 _CMS_OPTIONS = ("header", "bare", "stamp")
@@ -176,6 +185,18 @@ def cms(chain, directories, listed=None, header=True, bare=False, stamp=None):
     return asn1_cms.ContentInfo(
         {"content_type": "signed_data", "content": asn1_cms.SignedData(signed)}
     ).dump()
+
+
+def sign_file(path, content, identifier, chain, **options):
+    """Sign a file that is not a program, with attributes next to it as in a zip."""
+    write(path, content)
+    parts = signature(content, identifier, chain, **options)
+    attributes = {
+        f"com.apple.cs.{SIGNATURE_FILES[slot]}": parts[slot] for slot in parts
+    }
+    folder, name = os.path.split(path)
+    write(os.path.join(folder, f"._{name}"), write_appledouble(attributes))
+    return hashlib.sha256(parts[0]).digest()[:20]
 
 
 def signature(content, identifier, chain, info=None, seal=None, kinds=(2,), **options):
@@ -367,11 +388,5 @@ def sign_library(root, identifier, chain, name, content):
 
 def _write_parts(folder, parts):
     """Keep the parts of a signature in files."""
-    names = {
-        0: "CodeDirectory",
-        2: "CodeRequirements",
-        0x1000: "CodeRequirements-1",
-        0x10000: "CodeSignature",
-    }
     for slot, part in parts.items():
-        write(os.path.join(folder, names[slot]), part)
+        write(os.path.join(folder, SIGNATURE_FILES[slot]), part)

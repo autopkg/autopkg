@@ -16,6 +16,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from autopkglib import ProcessorError
+from autopkglib.applefmt.appledouble import write_appledouble
 from autopkglib.applefmt.cpio import CpioError, extract_archive, write_archive
 from autopkglib.applefmt.pkg import expand_flat_package, extract_xar, flatten_package
 from autopkglib.applefmt.tree import TreeError, TreeWriter
@@ -140,6 +141,23 @@ class TestExtractArchive(TempDirTest):
             {"f", "._lonely", "g", "._g"},
         )
         self.assertIn("._f", self.extract(data))
+
+    def test_appledouble_companions_with_a_signature_are_kept(self):
+        """VirtualBox has such a file in its package."""
+        signed = write_appledouble({"com.apple.cs.CodeSignature": b"signature"})
+        other = write_appledouble({"com.apple.quarantine": b"x"})
+        data = (
+            member("./f")
+            + member("./._f", data=signed)
+            + member("./g")
+            + member("./._g", data=other)
+            + member("./h")
+            + member("./._h", data=signed[:30])
+            + END
+        )
+        found = self.extract(data, drop_appledouble=True)
+        self.assertEqual(set(found), {"f", "._f", "g", "h"})
+        self.assertEqual(found["._f"][2], signed)
 
     def test_later_archives_merge_into_the_same_tree(self):
         self.extract(member("./a", 0o40755) + member("./a/f", data=b"old") + END)

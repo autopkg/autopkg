@@ -15,7 +15,8 @@ import plistlib
 import re
 import stat
 import struct
-from collections.abc import Iterator, Mapping, Sequence
+import unicodedata
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
@@ -23,11 +24,17 @@ from typing import Any
 from autopkglib import match_path_case
 from autopkglib.applefmt import pkgsig
 from autopkglib.applefmt.apple_roots import apple_root_ders
+from autopkglib.applefmt.appledouble import (
+    SIGNATURE_PREFIX,
+    AppleDouble,
+    AppleDoubleError,
+    read_appledouble,
+)
 from autopkglib.applefmt.macho import (
     MachOError,
     Slice,
-    holds_libraries,
     is_macho,
+    is_unlinked,
     read_slices,
 )
 from autopkglib.applefmt.pkgsig import SignatureError
@@ -73,7 +80,7 @@ _CDHASH_LENGTH = 20
 _CDHASHES_PLIST = "1.2.840.113635.100.9.1"
 _CDHASHES = "1.2.840.113635.100.9.2"
 _DEVELOPER_ID = x509.ObjectIdentifier("1.2.840.113635.100.6.1.13")
-# Signatures of bundles whose main file is not a Mach-O file are kept in files.
+# Signatures of code without a Mach-O file are kept in files or attributes.
 _SIGNATURE_FILES = {
     0: "CodeDirectory",
     _REQUIREMENTS_SLOT: "CodeRequirements",
@@ -257,7 +264,7 @@ def _mapped(path: str) -> memoryview:
         raise CodeSignatureError(f"{path} is not a file")
     with open(path, "rb") as f:
         if os.fstat(f.fileno()).st_size == 0:
-            raise CodeSignatureError(f"{path} is empty, so it is not signed")
+            return memoryview(b"")
         return memoryview(mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ))
 
 
@@ -419,6 +426,8 @@ class _Verifier:
         code = _open_code(path, self._strict)
         if depth == 0:
             self._top = code.path
+        self._check_attributes(code.path)
+        self._check_attributes(code.executable)
         chains = []
         resources: dict[str, Any] | None = None
         kinds: dict[str, _Directory] = {}
@@ -437,6 +446,8 @@ class _Verifier:
                 raise CodeSignatureError(f"{path} does not seal its files")
             if self._strict:
                 _check_layout(code)
+                if os.path.basename(os.path.dirname(code.root)) == "Versions":
+                    self._check_attributes(code.root)
                 for version in _other_versions(code):
                     self.verify(version, requirement, depth + 1)
             if whole:
@@ -602,7 +613,7 @@ class _Verifier:
     def _verify_pages(code: _Code, best: _Directory, content: memoryview) -> None:
         if best.limit != len(content):
             raise CodeSignatureError(f"{code.executable} is not signed as a whole")
-        size = best.page_size or len(content)
+        size = best.page_size or len(content) or 1
         if len(best.pages) != (len(content) + size - 1) // size:
             raise CodeSignatureError(
                 f"{code.executable} has the wrong number of hashes"
@@ -650,7 +661,9 @@ class _Verifier:
         if not isinstance(files, dict) or not isinstance(rules, dict):
             raise CodeSignatureError(f"{code.path} has an outdated resource seal")
         compiled = _compile_rules(rules, self._strict)
-        left = dict(files)
+        left = {_plain(name): seal for name, seal in files.items()}
+        if len(left) != len(files):
+            raise CodeSignatureError(f"{code.path} seals two files with one name")
         root = code.root or ""
         executable = os.path.relpath(code.executable, root).replace(os.sep, "/")
         if code.executable == code.info_path:
@@ -659,8 +672,13 @@ class _Verifier:
         pending = [""]
         while pending:
             directory = pending.pop()
-            for name in sorted(os.listdir(os.path.join(root, directory))):
-                relative = f"{directory}/{name}" if directory else name
+            prefix = f"{directory}/" if directory else ""
+            names = _names(
+                os.path.join(root, directory),
+                lambda name, prefix=prefix: _plain(prefix + name) in left,
+            )
+            for name in names:
+                relative = prefix + name
                 if relative in (*_META_DIRECTORIES, "CodeResources", executable):
                     continue
                 path = os.path.join(root, relative)
@@ -675,9 +693,10 @@ class _Verifier:
                     raise CodeSignatureError(f"{path} is not covered by the signature")
                 if rule and rule.omit:
                     continue
-                if relative not in left:
+                key = _plain(relative)
+                if key not in left:
                     raise CodeSignatureError(f"{path} was added")
-                self._verify_item(code, path, mode, left.pop(relative), kinds, depth)
+                self._verify_item(code, path, mode, left.pop(key), kinds, depth)
         for relative, seal in left.items():
             if not (isinstance(seal, dict) and seal.get("optional") is True):
                 raise CodeSignatureError(f"{os.path.join(root, relative)} is missing")
@@ -718,6 +737,48 @@ class _Verifier:
                 wanted = seal.get(kind, seal.get("hash"))
                 if digest.digest()[: kinds[kind].hash_length] != wanted:
                     raise CodeSignatureError(f"{path} was changed")
+            self._check_attributes(path)
+
+    def _check_attributes(self, path: str) -> None:
+        """Refuse what codesign --strict does not allow besides a file's contents."""
+        double = _read_double(path) if self._strict else None
+        if double and (double.finder_info or double.resource_fork):
+            raise CodeSignatureError(
+                f"{path} has a resource fork or Finder information, "
+                "which are not allowed"
+            )
+
+
+def _plain(path: str) -> str:
+    """Return a path as macOS compares it, however its accents are stored."""
+    return unicodedata.normalize("NFC", path)
+
+
+def _read_double(path: str) -> AppleDouble | None:
+    """Return the attributes of a file on a Mac, from the "._" file next to it."""
+    folder, name = os.path.split(os.path.normpath(path))
+    beside = os.path.join(folder, f"._{name}")
+    if not os.path.lexists(beside) or not stat.S_ISREG(os.lstat(beside).st_mode):
+        return None
+    try:
+        return read_appledouble(_read_file(beside))
+    except AppleDoubleError:
+        return None
+
+
+def _names(folder: str, is_sealed: Callable[[str], bool] | None = None) -> list[str]:
+    """Return what is in a folder, without files that only hold attributes.
+
+    On a Mac those are not files, and codesign ignores attributes it does not use.
+    """
+    names = set(os.listdir(folder))
+    return sorted(
+        name
+        for name in names
+        if not (name.startswith("._") and name[2:] in names)
+        or (is_sealed is not None and is_sealed(name))
+        or _read_double(os.path.join(folder, name[2:])) is None
+    )
 
 
 def _best_rule(rules: list[_Rule], path: str) -> _Rule | None:
@@ -755,14 +816,14 @@ def _is_data(path: str) -> bool:
 def _check_layout(code: _Code) -> None:
     """Check that nothing lies outside the part of the bundle that is sealed."""
     top, root = code.path, code.root or ""
-    for name in os.listdir(os.path.join(root, "_CodeSignature")):
+    for name in _names(os.path.join(root, "_CodeSignature")):
         if name not in ("CodeResources", *_SIGNATURE_FILES.values()):
             raise CodeSignatureError(f"{root}/_CodeSignature/{name} was added")
     if root == top:
         return
     versions = os.path.join(top, "Versions")
     versioned = os.path.dirname(root) == versions
-    for name in os.listdir(top):
+    for name in _names(top):
         path = os.path.join(top, name)
         if name == ("Versions" if versioned else "Contents"):
             continue
@@ -788,7 +849,7 @@ def _other_versions(code: _Code) -> list[str]:
     if os.path.dirname(code.root or "") != versions:
         return []
     found = []
-    for name in sorted(os.listdir(versions)):
+    for name in _names(versions):
         path = os.path.join(versions, name)
         if name == "Current" or path == code.root:
             continue
@@ -902,7 +963,7 @@ def _signatures(
 ) -> Iterator[tuple[dict[int, bytes], memoryview, bytes | None]]:
     """Return each signature's parts, the code it covers and its Info.plist."""
     info = None if code.info_path is None else _read_file(code.info_path)
-    if is_macho(bytes(data[:8])) and not holds_libraries(data):
+    if is_macho(bytes(data[:8])) and not is_unlinked(data):
         try:
             slices: list[Slice] = read_slices(data)
         except MachOError as err:
@@ -918,8 +979,16 @@ def _signatures(
             yield parts, one.data, embedded
         return
     if code.root is None:
-        # codesign signs other files with extended attributes, which are lost here.
-        raise CodeSignatureError(f"{code.path} has no signature that can be read")
+        double = _read_double(code.path) or AppleDouble()
+        parts = {
+            slot: double.attributes[SIGNATURE_PREFIX + name]
+            for slot, name in _SIGNATURE_FILES.items()
+            if SIGNATURE_PREFIX + name in double.attributes
+        }
+        if not parts:
+            raise CodeSignatureError(f"{code.path} has no signature that can be read")
+        yield parts, data, None
+        return
     folder = os.path.join(code.root, "_CodeSignature")
     parts = {
         slot: _read_file(os.path.join(folder, name))

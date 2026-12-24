@@ -21,6 +21,7 @@ except ImportError:
     HAVE_CRYPTO = False
 
 if HAVE_CRYPTO:
+    from autopkglib.applefmt.appledouble import write_appledouble
     from autopkglib.applefmt import codesig
     from autopkglib.applefmt.codesig import (
         CodeSignatureError,
@@ -306,6 +307,78 @@ class TestTool(CodeSignatureTestCase):
 
 
 @unittest.skipIf(sys.platform == "win32", "Bundles are not verified on Windows")
+class TestSignedFile(CodeSignatureTestCase):
+    """Files that are not programs have their signature in extended attributes."""
+
+    def setUp(self):
+        super().setUp()
+        self.file = self.path("script")
+        self.beside = self.path("._script")
+        signer.sign_file(self.file, b"#!/bin/sh\n", "script", self.chain, kinds=(1, 2))
+
+    def test_valid_file(self):
+        self.assertEqual(self.verify(self.file, "identifier script"), NAMES)
+
+    def test_changed_file_is_refused(self):
+        for content in (b"#!/bin/zs\n", b"#!/bin/sh\n\n", b""):
+            with self.subTest(content):
+                signer.write(self.file, content)
+                self.refused(self.file, "changed|signed|match")
+
+    def test_object_file(self):
+        """codesign signs an object file like a script, and not like a program."""
+        thin = struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 1, 0, 0, 0, 0) + b"code"
+        fat = struct.pack(">7I", 0xCAFEBABE, 1, 0x0100000C, 0, 28, len(thin), 0) + thin
+        for content in (thin, fat):
+            with self.subTest(content[:4]):
+                signer.sign_file(self.file, content, "object", self.chain)
+                self.assertEqual(self.verify(self.file, "identifier object"), NAMES)
+                signer.write(self.file, content[:-1] + b"x")
+                self.refused(self.file, "was changed")
+                # A program needs its signature inside.
+                program = content.replace(thin[:16], thin[:12] + b"\2\0\0\0")
+                signer.sign_file(self.file, program, "object", self.chain)
+                self.refused(self.file, "The code is not signed")
+
+    def test_empty_file(self):
+        """Files that only mark something are signed too."""
+        path = self.path("empty")
+        signer.sign_file(path, b"", "mark", self.chain)
+        self.assertEqual(self.verify(path, "identifier mark"), NAMES)
+        signer.write(path, b"x")
+        self.refused(path, "not signed as a whole")
+        signer.write(self.path("other"))
+        self.refused(self.path("other"), "no signature")
+
+    def test_changed_attributes_are_refused(self):
+        good = signer.read(self.beside)
+        for i in range(len(good) - 1, 0, -7):
+            changed = bytearray(good)
+            changed[i] ^= 0x20
+            signer.write(self.beside, bytes(changed))
+            try:
+                names = self.verify(self.file, "identifier script")
+            except CodeSignatureError:
+                continue
+            # Some bytes of the container and of the message have no meaning.
+            self.assertEqual(names, NAMES)
+
+    def test_missing_or_damaged_attributes(self):
+        good = signer.read(self.beside)
+        for content in (b"", good[:-1], write_appledouble({"com.example": b"x"})):
+            with self.subTest(content[:4]):
+                signer.write(self.beside, content)
+                self.refused(self.file, "no signature")
+        os.remove(self.beside)
+        self.refused(self.file, "no signature")
+
+    def test_attributes_through_a_link_are_not_read(self):
+        os.rename(self.beside, self.path("other"))
+        os.symlink("other", self.beside)
+        self.refused(self.file, "no signature")
+
+
+@unittest.skipIf(sys.platform == "win32", "Bundles are not verified on Windows")
 class TestBundle(CodeSignatureTestCase):
     def setUp(self):
         super().setUp()
@@ -393,6 +466,95 @@ class TestBundle(CodeSignatureTestCase):
         os.mkdir(self.inside("Contents/Resources/empty"))
         self.assertEqual(self.verify(self.app), NAMES)
 
+    def test_script_among_the_nested_code(self):
+        path = self.inside("Contents/MacOS/script")
+        signer.sign_file(path, b"#!/bin/sh\n", "script", self.chain)
+        self.nested["MacOS/script"] = "identifier script"
+        self.sign()
+        self.assertEqual(self.verify(self.app), NAMES)
+        self.write("Contents/MacOS/script", b"#!/bin/zs\n")
+        self.refused(self.app, "script")
+
+    def test_attributes_that_codesign_ignores(self):
+        double = write_appledouble({"com.apple.quarantine": b"x"})
+        for name in (
+            "Contents/._MacOS",
+            "Contents/MacOS/._App",
+            "Contents/._Info.plist",
+            "Contents/_CodeSignature/._CodeResources",
+            "Contents/Resources/._a.txt",
+            "Contents/Resources/._link",
+            "Contents/Resources/._en.lproj",
+            "._Contents",
+            f"{FRAMEWORK}/Versions/._A",
+            f"{FRAMEWORK}/._Versions",
+        ):
+            self.write(name, double)
+        self.write("../._App.app", double)
+        self.assertEqual(self.verify(self.app), NAMES)
+
+    def test_files_that_only_look_like_attributes(self):
+        double = write_appledouble({"com.example": b"x"})
+        for name, content in (
+            ("Contents/Resources/._a.txt", b"x"),
+            ("Contents/Resources/._none.txt", double),
+            ("Contents/_CodeSignature/._none", double),
+            ("._none", double),
+        ):
+            with self.subTest(name):
+                self.write(name, content)
+                self.refused(self.app, "was added|not covered")
+                os.remove(self.inside(name))
+
+    def test_sealed_file_that_looks_like_attributes(self):
+        name = "Contents/Resources/._a.txt"
+        self.write(name, write_appledouble({"com.example": b"x"}))
+        self.sign()
+        self.assertEqual(self.verify(self.app), NAMES)
+        self.write(name, write_appledouble({"com.example": b"y"}))
+        self.refused(self.app, "was changed")
+
+    def test_finder_information_and_resource_forks(self):
+        """codesign --strict only looks for these at what it has a hash of."""
+        for double in (
+            write_appledouble({}, b"TEXTttxt"),
+            write_appledouble({}, b"", b"fork"),
+        ):
+            for name, is_allowed in (
+                ("../._App.app", False),
+                ("Contents/MacOS/._App", False),
+                ("Contents/MacOS/._tool", False),
+                ("Contents/Resources/._a.txt", False),
+                ("Contents/._Resources", True),
+                ("Contents/._Info.plist", True),
+                ("Contents/_CodeSignature/._CodeResources", True),
+            ):
+                with self.subTest(name):
+                    self.write(name, double)
+                    self.assertEqual(self.verify(self.app, strict=False), NAMES)
+                    if is_allowed:
+                        self.assertEqual(self.verify(self.app), NAMES)
+                    else:
+                        self.refused(self.app, "resource fork or Finder information")
+                    os.remove(self.inside(name))
+
+    def test_finder_information_on_a_framework(self):
+        double = write_appledouble({}, b"\0" * 8 + b"\x20")
+        for folder, is_allowed in (
+            ("", False),
+            ("Versions/A", False),
+            ("Versions", True),
+            ("Versions/A/Resources", True),
+        ):
+            above, name = os.path.split(os.path.normpath(f"{FRAMEWORK}/{folder}"))
+            with self.subTest(folder):
+                self.write(f"{above}/._{name}", double)
+                if is_allowed:
+                    self.assertEqual(self.verify(self.app), NAMES)
+                else:
+                    self.refused(self.app, "resource fork or Finder information")
+                os.remove(self.inside(f"{above}/._{name}"))
+
     def test_custom_icon_of_a_folder_in_an_app(self):
         icon = "Contents/Resources/Folder/Icon\r"
         self.write(icon, b"")
@@ -402,6 +564,17 @@ class TestBundle(CodeSignatureTestCase):
         self.refused(self.app, "was changed")
         os.rename(self.inside(icon), self.inside(icon[:-1]))
         self.refused(self.app, "was added")
+
+    def test_names_with_accents_match_however_they_are_stored(self):
+        composed, decomposed = "Contents/Resources/\u00fc", "Contents/Resources/u\u0308"
+        self.write(composed)
+        self.sign()
+        os.rename(self.inside(composed), self.inside(decomposed))
+        self.assertEqual(self.verify(self.app), NAMES)
+        self.write(composed)
+        if len(os.listdir(self.inside("Contents/Resources"))) == 5:
+            # Linux can have both, and only one of them is what was signed.
+            self.refused(self.app, "was added")
 
     def test_added_files_are_refused(self):
         kit = f"{FRAMEWORK}/Versions"

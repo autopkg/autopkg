@@ -46,6 +46,11 @@ EXTNS = {
 ZIP_UTF8_FLAG = 0x800
 # Largest symlink target we will read out of a zip entry.
 MAX_SYMLINK_TARGET = 4096
+# Where zips made on a Mac keep attributes, and the largest that we will read.
+MAC_ATTRIBUTES = "__MACOSX/"
+MAX_MAC_ATTRIBUTES = 64 * 1024 * 1024
+# Extract in Python, with what ditto on macOS does with the attributes in zips.
+LIKE_DITTO = "auto"
 
 ExtractorType = Union[type[tarfile.TarFile], type[zipfile.ZipFile]]
 Extractor = Union[tarfile.TarFile, zipfile.ZipFile]
@@ -111,10 +116,12 @@ def _open_zip(path: str) -> Iterator[zipfile.ZipFile]:
             yield opened
 
 
-def _default_use_python_native_extractor() -> bool:
+def _default_use_python_native_extractor() -> bool | str:
     if is_mac():
         return False
-    return True
+    if is_windows():
+        return True
+    return LIKE_DITTO
 
 
 class Unarchiver(Processor):
@@ -156,7 +163,8 @@ class Unarchiver(Processor):
                 "Python code, or calls out to a platform specific utility. "
                 "The default is determined on a platform specific basis. "
                 "Currently, this means that on macOS platform utilities are used, "
-                "and otherwise Python is used."
+                "and otherwise Python is used. If a recipe sets this to True, "
+                "attributes in a zip's __MACOSX folder stay there on any platform."
             ),
             "default": _default_use_python_native_extractor(),
         },
@@ -333,8 +341,14 @@ class Unarchiver(Processor):
                 destination_path,
             )
             self._validate_archive_members(archive, destination_path)
+            # Recipes ask for Python to have the app without these attributes.
+            like_ditto = self.env["USE_PYTHON_NATIVE_EXTRACTOR"] == LIKE_DITTO
+            moved = self._find_mac_attributes(archive) if like_ditto else {}
             for info in archive.infolist():
-                target = os.path.join(dest_real, info.filename.rstrip("/"))
+                name = moved.get(info.filename, info.filename)
+                if name is None:
+                    continue
+                target = os.path.join(dest_real, name.rstrip("/"))
                 # A link already on disk must not redirect this member outside.
                 # Resolving the parent catches that.
                 parent = os.path.realpath(os.path.dirname(target))
@@ -382,6 +396,35 @@ class Unarchiver(Processor):
                     info.filename = info.filename.encode("cp437").decode("utf-8")
                 except UnicodeError:
                     continue
+
+    @staticmethod
+    def _find_mac_attributes(archive: zipfile.ZipFile) -> dict[str, str | None]:
+        """Say where to put what is in a zip's __MACOSX folder. None is nowhere.
+
+        macOS gives these attributes to the files they belong to.
+        Elsewhere, those that signatures need are kept next to the files.
+        """
+        from autopkglib.applefmt.appledouble import AppleDoubleError, read_appledouble
+
+        names = {info.filename.rstrip("/") for info in archive.infolist()}
+        moved: dict[str, str | None] = {}
+        for info in archive.infolist():
+            if not info.filename.startswith(MAC_ATTRIBUTES):
+                continue
+            moved[info.filename] = None
+            path = info.filename[len(MAC_ATTRIBUTES) :]
+            folder, _, name = path.rpartition("/")
+            owner = f"{folder}/{name[2:]}" if folder else name[2:]
+            if not name.startswith("._") or owner not in names or path in names:
+                continue
+            if info.file_size > MAX_MAC_ATTRIBUTES:
+                raise ProcessorError(f"Archive member {info.filename!r} is too large.")
+            try:
+                if read_appledouble(archive.read(info)).matters_to_codesign:
+                    moved[info.filename] = path
+            except AppleDoubleError:
+                continue
+        return moved
 
     def _create_symlinks(self, links: list[tuple[str, str]], root: str) -> None:
         """Create links, then check where the relative ones lead.

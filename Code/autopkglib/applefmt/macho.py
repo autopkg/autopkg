@@ -15,6 +15,7 @@ _THIN = {
     b"\xfe\xed\xfa\xcf": (">", 32, True),
 }
 _LIBRARY = b"!<arch>\n"
+_OBJECT = 1
 _MAX_SLICES = 32
 _MAX_COMMANDS_SIZE = 16 * 1024 * 1024
 _LC_SEGMENT, _LC_SEGMENT_64, _LC_CODE_SIGNATURE = 0x1, 0x19, 0x1D
@@ -45,14 +46,24 @@ def is_macho(start: bytes) -> bool:
     return start[:4] in _FAT and 0 < int.from_bytes(start[4:8], "big") <= _MAX_SLICES
 
 
-def holds_libraries(data: memoryview) -> bool:
-    """Whether a file has static libraries for its architectures instead of code."""
+def is_unlinked(data: memoryview) -> bool:
+    """Whether a Mach-O file has only object files or static libraries in it.
+
+    codesign signs those like files that are not code at all.
+    """
     try:
-        ranges = _read_ranges(data)
+        ranges = _read_ranges(data) or [(0, len(data))]
+        return all(_is_unlinked(data[offset:]) for offset, _ in ranges)
     except (MachOError, struct.error):
         return False
-    return bool(ranges) and all(
-        bytes(data[offset : offset + len(_LIBRARY)]) == _LIBRARY for offset, _ in ranges
+
+
+def _is_unlinked(data: memoryview) -> bool:
+    if bytes(data[: len(_LIBRARY)]) == _LIBRARY:
+        return True
+    kind = _THIN.get(bytes(data[:4]))
+    return (
+        kind is not None and struct.unpack_from(f"{kind[0]}I", data, 12)[0] == _OBJECT
     )
 
 

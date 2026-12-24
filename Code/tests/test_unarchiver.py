@@ -29,6 +29,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from autopkglib import ProcessorError
+from autopkglib.applefmt.appledouble import write_appledouble
 from autopkglib.Unarchiver import Unarchiver
 from tests import get_processor_module
 
@@ -83,7 +84,9 @@ class TestUnarchiver(unittest.TestCase):
     @unittest.mock.patch.object(UnarchiverModule, "is_mac", return_value=False)
     def test_default_extractor_selection_other(self, *_mocks):
         """Test that we use native extraction on other platforms."""
-        self.assertEqual(True, UnarchiverModule._default_use_python_native_extractor())
+        default = UnarchiverModule._default_use_python_native_extractor()
+        self.assertTrue(default)
+        self.assertNotEqual(True, default)
 
     @unittest.mock.patch.object(UnarchiverModule, "is_windows", return_value=True)
     @unittest.mock.patch.object(UnarchiverModule, "is_mac", return_value=False)
@@ -411,13 +414,13 @@ class TestUnarchiver(unittest.TestCase):
     # _extract_native: real archives, no mocks
     # ---------------------------------------------------------------------------
 
-    def _native_run(self, name, fmt=None):
+    def _native_run(self, name, fmt=None, native=True):
         """Run the processor on an archive in tmp_dir; return the destination."""
         dest = os.path.join(self.tmp_dir.name, "out", name)
         self.processor.env["archive_path"] = os.path.join(self.tmp_dir.name, name)
         self.processor.env["destination_path"] = dest
         self.processor.env["archive_format"] = fmt
-        self.processor.env["USE_PYTHON_NATIVE_EXTRACTOR"] = True
+        self.processor.env["USE_PYTHON_NATIVE_EXTRACTOR"] = native
         # Windows unpacks zips with Python alone, but can still run these tests.
         with unittest.mock.patch.object(
             UnarchiverModule, "is_windows", return_value=False
@@ -533,6 +536,44 @@ class TestUnarchiver(unittest.TestCase):
                     dest = self._native_run(name)
                     self._assert_hello(dest)
                     self.assertEqual("dir", os.readlink(os.path.join(dest, "current")))
+
+    def test_native_zip_keeps_attributes_that_signatures_need(self):
+        needed = write_appledouble({"com.apple.cs.CodeDirectory": b"x"})
+        other = write_appledouble({"com.apple.quarantine": b"x"})
+        path = os.path.join(self.tmp_dir.name, "mac.zip")
+        with zipfile.ZipFile(path, "w") as zf:
+            for name in ("top", "Foo.app/a", "Foo.app/b", "Foo.app/c", "Foo.app/._d"):
+                self._zip_add(zf, name, b"file")
+            self._zip_add(zf, "Foo.app/d", b"file")
+            for name, content in (
+                ("._top", needed),
+                ("Foo.app/._a", needed),
+                ("Foo.app/._b", other),
+                ("Foo.app/._c", b"not valid"),
+                ("Foo.app/._d", needed),
+                ("Foo.app/._gone", needed),
+                ("Foo.app/plain", b"x"),
+            ):
+                self._zip_add(zf, f"__MACOSX/{name}", content)
+
+        dest = self._native_run("mac.zip", native="auto")
+        self.assertEqual({"top", "._top", "Foo.app"}, set(os.listdir(dest)))
+        self.assertEqual(
+            {"a", "._a", "b", "c", "d", "._d"},
+            set(os.listdir(os.path.join(dest, "Foo.app"))),
+        )
+        for name, content in (("._top", needed), ("Foo.app/._d", b"file")):
+            with open(os.path.join(dest, name), "rb") as f:
+                self.assertEqual(content, f.read())
+
+    def test_native_zip_is_unpacked_as_it_is_if_a_recipe_asks_for_python(self):
+        """AppZapper's recipe does, as codesign refuses the attributes it has."""
+        path = os.path.join(self.tmp_dir.name, "mac.zip")
+        with zipfile.ZipFile(path, "w") as zf:
+            self._zip_add(zf, "a", b"file")
+            self._zip_add(zf, "__MACOSX/._a", write_appledouble({}, b"TEXT"))
+        dest = self._native_run("mac.zip")
+        self.assertEqual({"a", "__MACOSX"}, set(os.listdir(dest)))
 
     def test_native_zip_non_unix_entry_is_plain_file(self):
         path = os.path.join(self.tmp_dir.name, "dos.zip")

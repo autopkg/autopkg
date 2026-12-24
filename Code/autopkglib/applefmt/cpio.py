@@ -130,8 +130,9 @@ def extract_archive(
 
     The payload is an odc cpio archive, plain or compressed as gzip, bzip2 or pbzx.
     Ownership is not applied.
-    With drop_appledouble, "._name" files that hold name's metadata are left out.
-    ditto turns those into extended attributes, which only exist on macOS.
+    With drop_appledouble, "._name" files that hold name's metadata are left out,
+    unless its signature needs them. ditto turns all of them into extended attributes,
+    which only exist on macOS.
     On an error, what was written so far stays there.
 
     Returns the mode the archive has for destination itself, which is not applied.
