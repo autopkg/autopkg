@@ -41,6 +41,7 @@ from autopkglib import (  # noqa: F401  (valid_override_file + valid_recipe_dict
     RECIPE_EXTS,
     AutoPackager,
     AutoPackagerError,
+    AutoPackagerLoadError,
     PreferenceError,
     StaleRecipeMapError,
     _iter_recipe_glob_matches,
@@ -76,6 +77,7 @@ from autopkglib import (  # noqa: F401  (valid_override_file + valid_recipe_dict
     recipe_from_file,
     redirect_log_to_stderr,
     remove_recipe_extension,
+    reset_processor_registry,
     resolve_shared_processor_recipe_path,
     set_pref,
     valid_override_dict,
@@ -1206,6 +1208,9 @@ def processor_info(argv):
         )
     except (KeyError, AttributeError):
         log_err(f"Unknown processor '{processor_name}'")
+        return -1
+    except AutoPackagerLoadError as err:
+        log_err(str(err))
         return -1
 
     try:
@@ -2685,6 +2690,9 @@ def run_recipes(argv):  # noqa: C901
         # don't make suggestions or search Github if told to be quiet
         make_suggestions = False
     for recipe_path in recipe_paths:
+        # Don't let a processor loaded for an earlier recipe satisfy a later one,
+        # whose trust info never covered it.
+        reset_processor_registry()
         try:
             recipe = load_recipe(
                 recipe_path,

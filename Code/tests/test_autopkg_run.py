@@ -292,6 +292,29 @@ class TestAutoPkgRun(unittest.TestCase):
         self.assertEqual(failure["message"], str(load_error))
         self.assertIn("StaleRecipeMapError", failure["traceback"])
 
+    def test_run_recipes_forgets_processors_between_recipes(self):
+        """A processor loaded for one recipe must not be there for the next."""
+        self.addCleanup(autopkglib.reset_processor_registry)
+        registered = []
+
+        def fake_load_recipe(*args, **kwargs):
+            registered.append("LeftoverProcessor" in autopkglib.processor_names())
+            autopkglib.add_processor("LeftoverProcessor", autopkglib.Processor)
+            return None
+
+        argv = ["autopkg", "run", "First.recipe", "Second.recipe"]
+        with (
+            patch.object(autopkg, "get_override_dirs", return_value=[]),
+            patch.object(autopkg, "get_search_dirs", return_value=[]),
+            patch.object(autopkg, "get_cache_dir", return_value=self.tmp_dir.name),
+            patch.object(autopkg, "load_recipe", side_effect=fake_load_recipe),
+            patch.object(autopkg, "log"),
+            patch.object(autopkg, "log_err"),
+        ):
+            autopkg.run_recipes(argv)
+
+        self.assertEqual(registered, [False, False])
+
     def test_parse_recipe_list_plist_format(self):
         """Test parse_recipe_list with plist format."""
         recipe_list_data = {
