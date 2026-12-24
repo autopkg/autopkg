@@ -38,6 +38,8 @@ if sys.platform == "darwin":
     # Create a module
     autopkgserver = types.ModuleType("autopkgserver")
     autopkgserver.__file__ = str(autopkgserver_path)
+    # Other tests import modules from the directory of the same name.
+    autopkgserver.__path__ = [str(autopkgserver_path.parent)]
     sys.modules["autopkgserver"] = autopkgserver
 
     # Execute the code in the module's namespace

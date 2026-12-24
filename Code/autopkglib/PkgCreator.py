@@ -16,13 +16,21 @@
 
 """See docstring for PkgCreator class"""
 
+import logging
 import os.path
 import plistlib
 import socket
 import subprocess
 from xml.etree import ElementTree as ET  # nosec B405
 
-from autopkglib import Processor, ProcessorError, is_mac, log_err
+from autopkglib import (
+    Processor,
+    ProcessorError,
+    is_mac,
+    is_windows,
+    log_err,
+    match_path_case,
+)
 
 AUTO_PKG_SOCKET = "/var/run/autopkgserver"
 
@@ -30,7 +38,9 @@ __all__ = ["PkgCreator"]
 
 
 class PkgCreator(Processor):
-    """Calls autopkgserver to create a package."""
+    """Calls autopkgserver to create a package.
+
+    On Linux this is done in Python."""
 
     description = __doc__
     lifecycle = {"introduced": "0.1.0"}
@@ -101,19 +111,17 @@ class PkgCreator(Processor):
             )
             search_dirs.extend(parent_recipe_dirs)
         for directory in search_dirs:
-            test_item = os.path.join(directory, relpath)
+            test_item = match_path_case(os.path.join(directory, relpath), directory)
             if os.path.exists(test_item):
                 return os.path.normpath(test_item)
 
         raise ProcessorError(f"Can't find {relpath}")
 
     def xar_expand(self, source_path) -> None:
-        """Uses xar to expand an archive"""
+        """Extracts an archive's PackageInfo. Off macOS this does not use xar."""
         if not is_mac():
-            raise ProcessorError(
-                "Package inspection is only supported on macOS. "
-                "The 'xar' utility is not available on this platform."
-            )
+            self.python_expand(source_path)
+            return
 
         try:
             xarcmd = [
@@ -137,6 +145,19 @@ class PkgCreator(Processor):
             raise ProcessorError(
                 f"extraction of {source_path} with xar failed: {stderr}"
             )
+
+    def python_expand(self, source_path) -> None:
+        """Extracts an archive's PackageInfo in Python"""
+        from autopkglib.applefmt.xar import XarError, XarReader
+
+        destination = os.path.join(self.env["RECIPE_CACHE_DIR"], "PackageInfo")
+        try:
+            with XarReader(source_path) as reader:
+                contents = reader.read_file("PackageInfo")
+            with open(destination, "wb") as f:
+                f.write(contents)
+        except (XarError, OSError) as err:
+            raise ProcessorError(f"extraction of {source_path} failed: {err}") from err
 
     def pkg_already_exists(self, pkg_path, identifier, version) -> bool:
         """Check for an existing flat package in the output dir and compare its
@@ -252,16 +273,7 @@ class PkgCreator(Processor):
             self.env["new_package_request"] = False
             return
 
-        # Send packaging request.
-        try:
-            self.output("Connecting")
-            self.connect()
-            self.output("Sending packaging request")
-            self.env["new_package_request"] = True
-            pkg_path = self.send_request(request)
-        finally:
-            self.output("Disconnecting")
-            self.disconnect()
+        pkg_path = self.build(request)
 
         # Return path to pkg.
         self.env["pkg_path"] = pkg_path
@@ -275,14 +287,38 @@ class PkgCreator(Processor):
             },
         }
 
+    def build(self, request) -> str:
+        """Get a packaging request done and return the path to the package.
+        Off macOS there is no autopkgserver, and the package is built in Python."""
+        self.env["new_package_request"] = True
+        if not is_mac():
+            return self.python_build(request)
+        try:
+            self.output("Connecting")
+            self.connect()
+            self.output("Sending packaging request")
+            return self.send_request(request)
+        finally:
+            self.output("Disconnecting")
+            self.disconnect()
+
+    @staticmethod
+    def python_build(request) -> str:
+        """Build a package without autopkgserver"""
+        if is_windows():
+            raise ProcessorError(
+                "Package creation is not supported on Windows, "
+                "which does not keep the permissions of a package's files."
+            )
+        from autopkgserver.pythonpackager import PackagerError, PythonPackager
+
+        try:
+            return PythonPackager(logging.getLogger("packager"), request).package()
+        except PackagerError as err:
+            raise ProcessorError(str(err)) from err
+
     def connect(self) -> None:
         """Connect to autopkgserver"""
-        if not is_mac():
-            raise ProcessorError(
-                "Package creation is only supported on macOS. "
-                "The 'pkgbuild' utility is not available on this platform."
-            )
-
         try:
             self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             self.socket.connect(AUTO_PKG_SOCKET)

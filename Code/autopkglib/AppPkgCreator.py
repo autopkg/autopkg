@@ -28,7 +28,9 @@ __all__ = ["AppPkgCreator"]
 
 
 class AppPkgCreator(DmgMounter, PkgCreator):
-    """Calls autopkgserver to create a package from an application."""
+    """Calls autopkgserver to create a package from an application.
+
+    On Linux this is done in Python."""
 
     description = __doc__
     lifecycle = {"introduced": "1.0"}
@@ -197,9 +199,11 @@ class AppPkgCreator(DmgMounter, PkgCreator):
                 shutil.copy(source_item, dest_item)
             self.output(f"Copied {source_item} to {dest_item}")
         except OSError as err:
-            raise ProcessorError(
-                f"Can't copy {source_item} to {dest_item}: {err.strerror}"
-            )
+            reason = err.strerror
+            if isinstance(err, shutil.Error) and err.args and err.args[0]:
+                # A list of what could not be copied, where, and why.
+                reason = err.args[0][0][-1]
+            raise ProcessorError(f"Can't copy {source_item} to {dest_item}: {reason}")
 
         # build a package request
         request = {
@@ -215,16 +219,7 @@ class AppPkgCreator(DmgMounter, PkgCreator):
             "pkgbuild_args": self.env.get("pkgbuild_args") or [],
         }
 
-        # Send packaging request.
-        try:
-            self.output("Connecting")
-            self.connect()
-            self.output("Sending packaging request")
-            self.env["new_package_request"] = True
-            pkg_path = self.send_request(request)
-        finally:
-            self.output("Disconnecting")
-            self.disconnect()
+        pkg_path = self.build(request)
 
         # Tidy up, deleting the payload dir we created earlier.
         shutil.rmtree(pkgroot)
