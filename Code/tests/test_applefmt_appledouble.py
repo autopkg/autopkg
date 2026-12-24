@@ -2,16 +2,20 @@
 """Tests for autopkglib.applefmt.appledouble."""
 
 import os
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 
 from autopkglib.applefmt.appledouble import (
     AppleDouble,
     AppleDoubleError,
+    lacks_finder_info,
+    mark_no_finder_info,
     read_appledouble,
     write_appledouble,
 )
@@ -103,6 +107,41 @@ class TestAppleDouble(unittest.TestCase):
             at += (11 + length + 3) // 4 * 4
         with self.assertRaisesRegex(AppleDoubleError, "invalid attributes"):
             read_appledouble(bytes(data))
+
+
+class TestNoFinderInfo(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.app = os.path.join(folder.name, "A.app")
+        self.copy = os.path.join(folder.name, "B.app")
+        os.mkdir(self.app)
+
+    def test_folders_are_not_marked_by_themselves(self):
+        self.assertFalse(lacks_finder_info(self.app))
+        self.assertFalse(lacks_finder_info(self.copy))
+
+    @unittest.skipUnless(sys.platform == "linux", "Only Linux needs this")
+    def test_copies_keep_the_mark(self):
+        try:
+            os.setxattr(self.app, "user.test", b"")
+        except OSError as err:
+            self.skipTest(f"The disk does not keep attributes: {err}")
+        mark_no_finder_info(self.app)
+        os.chmod(self.app, 0o555)
+        shutil.copytree(self.app, self.copy, symlinks=True)
+        self.assertTrue(lacks_finder_info(self.app))
+        self.assertTrue(lacks_finder_info(self.copy))
+
+    def test_disks_and_systems_without_attributes(self):
+        for error in (OSError(95, "Operation not supported"), AttributeError()):
+            with (
+                self.subTest(error),
+                patch("os.setxattr", side_effect=error, create=True),
+                patch("os.getxattr", side_effect=error, create=True),
+            ):
+                mark_no_finder_info(self.app)
+                self.assertFalse(lacks_finder_info(self.app))
 
 
 if __name__ == "__main__":

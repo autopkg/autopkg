@@ -311,6 +311,19 @@ class TestCodeSignatureVerifierLinux(unittest.TestCase):
                     deep=deep,
                 )
 
+    def test_linux_app_in_a_disk_image(self):
+        fake = Mock(CodeSignatureError=_FakeSignatureError)
+        fake.verify_code_signature.return_value = NAMES
+        processor = self._app()
+        processor.env["input_path"] = "/x/Foo.dmg/F*.app"
+        with patch.object(processor, "mount", return_value=self.tmp.name) as mount:
+            with patch.object(processor, "unmount_if_mounted") as unmount:
+                self._run(processor, codesig=fake)
+        mount.assert_called_once_with("/x/Foo.dmg")
+        unmount.assert_called_once_with("/x/Foo.dmg")
+        path = fake.verify_code_signature.call_args.args[0]
+        self.assertEqual(path, os.path.join(self.tmp.name, "Foo.app"))
+
     def test_linux_app_failure_raises_with_the_reason(self):
         fake = Mock(CodeSignatureError=_FakeSignatureError)
         fake.verify_code_signature.side_effect = _FakeSignatureError("a.txt was added")
@@ -340,8 +353,8 @@ class TestCodeSignatureVerifierLinux(unittest.TestCase):
             self._run(processor, codesig=fake)
         fake.verify_code_signature.assert_not_called()
 
-    def test_linux_mpkg_xip_and_dmg_raise_macos_only(self):
-        for name in ("Foo.mpkg", "Foo.xip", "Foo.dmg"):
+    def test_linux_xip_and_dmg_raise_macos_only(self):
+        for name in ("Foo.xip", "Foo.dmg"):
             processor = self._processor(self._pkg(name), expected_authority_names=NAMES)
             with self.subTest(name=name):
                 with self.assertRaisesRegex(
@@ -351,13 +364,21 @@ class TestCodeSignatureVerifierLinux(unittest.TestCase):
                 self.assertIn("DISABLE_CODE_SIGNATURE_VERIFICATION", str(ctx.exception))
 
     def test_linux_bundle_pkg_directory_raises(self):
-        path = os.path.join(self.tmp.name, "Foo.pkg")
-        os.mkdir(path)
+        for name in ("Foo.pkg", "Foo.mpkg"):
+            path = os.path.join(self.tmp.name, name)
+            os.mkdir(path)
+            fake = _fake_pkgsig()
+            processor = self._processor(path, expected_authority_names=NAMES)
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ProcessorError, "only supported on macOS"):
+                    self._run(processor, fake)
+                fake.verify_package_signature.assert_not_called()
+
+    def test_linux_flat_mpkg_is_verified_like_a_pkg(self):
         fake = _fake_pkgsig()
-        processor = self._processor(path, expected_authority_names=NAMES)
-        with self.assertRaisesRegex(ProcessorError, "only supported on macOS"):
-            self._run(processor, fake)
-        fake.verify_package_signature.assert_not_called()
+        path = self._pkg("Foo.mpkg")
+        self._run(self._processor(path, expected_authority_names=NAMES), fake)
+        fake.verify_package_signature.assert_called_once()
 
     def test_linux_skips_darwin_version_check(self):
         processor = self._processor(self._pkg(), expected_authority_names=NAMES)

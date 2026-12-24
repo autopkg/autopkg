@@ -30,6 +30,7 @@ import sys
 import textwrap
 import traceback
 import unicodedata
+from contextlib import nullcontext
 from copy import deepcopy
 from typing import IO, Any, Iterable, Union
 
@@ -1821,6 +1822,25 @@ class AutoPackager:
         if self.verbose > 2:
             pprint.pprint(self.env)
 
+        with self._unpacked_images_kept(cache_dir):
+            self._process_steps(recipe, identifier)
+
+        if self.verbose > 2:
+            pprint.pprint(self.env)
+
+    def _unpacked_images_kept(self, cache_dir):
+        """Let steps share an unpacked disk image, where images cannot be mounted.
+
+        It is not in RECIPE_CACHE_DIR, where it could end up in a package.
+        """
+        if is_mac() or is_windows():
+            return nullcontext()
+        from autopkglib.applefmt.dmg import keep_images
+
+        return keep_images(cache_dir)
+
+    def _process_steps(self, recipe, identifier) -> None:
+        """Run the processors of a recipe."""
         for step in recipe["Process"]:
             if self.verbose:
                 print(step["Processor"])
@@ -1905,9 +1925,6 @@ class AutoPackager:
             if self.env.get("stop_processing_recipe"):
                 # processing should stop now
                 break
-
-        if self.verbose > 2:
-            pprint.pprint(self.env)
 
 
 def _cmp(x, y) -> int:

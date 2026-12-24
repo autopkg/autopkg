@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 try:
     import asn1crypto  # noqa: F401
@@ -21,8 +22,8 @@ except ImportError:
     HAVE_CRYPTO = False
 
 if HAVE_CRYPTO:
-    from autopkglib.applefmt.appledouble import write_appledouble
     from autopkglib.applefmt import codesig
+    from autopkglib.applefmt.appledouble import write_appledouble
     from autopkglib.applefmt.codesig import (
         CodeSignatureError,
         RequirementNotMet,
@@ -564,6 +565,28 @@ class TestBundle(CodeSignatureTestCase):
         self.refused(self.app, "was changed")
         os.rename(self.inside(icon), self.inside(icon[:-1]))
         self.refused(self.app, "was added")
+
+    def test_custom_icon_of_an_app(self):
+        self.sign()
+        icon = self.inside("Icon\r")
+        self.write("Icon\r", b"x")
+        self.refused(self.app, "may have Finder information")
+        with patch.object(codesig, "lacks_finder_info", return_value=True) as lacks:
+            self.assertEqual(self.verify(self.app), NAMES)
+            lacks.assert_called_once_with(self.app)
+            os.chmod(icon, 0o755)
+            self.refused(self.app, "not covered by the signature")
+            os.remove(icon)
+            os.symlink("Contents", icon)
+            self.refused(self.app, "not covered by the signature")
+            os.remove(icon)
+            os.mkdir(icon)
+            self.refused(self.app, "not covered by the signature")
+
+    def test_custom_icon_of_a_framework(self):
+        self.write(f"{FRAMEWORK}/Icon\r", b"")
+        with patch.object(codesig, "lacks_finder_info", return_value=True):
+            self.refused(self.app, "not covered by the signature")
 
     def test_names_with_accents_match_however_they_are_stored(self):
         composed, decomposed = "Contents/Resources/\u00fc", "Contents/Resources/u\u0308"

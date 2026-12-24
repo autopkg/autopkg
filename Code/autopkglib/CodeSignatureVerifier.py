@@ -33,7 +33,7 @@ RE_AUTHORITY_PKGUTIL = re.compile(r"\s+[1-9]+\. (?P<authority>.*)\n")
 
 MACOS_ONLY_MESSAGE = (
     "Code signature verification is only supported on macOS, except for flat "
-    ".pkg installer packages, apps, other bundles and command line tools, which "
+    "installer packages, apps, other bundles and command line tools, which "
     "are verified in Python on Linux. The "
     "'codesign' and 'pkgutil' utilities are not available on this platform. "
     "Note that all verification can be disabled by setting the variable "
@@ -56,9 +56,9 @@ def _version_tuple(version_string: str) -> tuple[int, int, int]:
 class CodeSignatureVerifier(DmgMounter):
     """Verifies application bundle or installer package signature.
 
-    On Linux, the signatures of flat .pkg files, apps, other bundles and tools
+    On Linux, the signatures of flat packages, apps, other bundles and tools
     are verified in Python against Apple's roots. There is no revocation check.
-    Disk images, .mpkg and .xip files are macOS-only.
+    The signatures of disk images themselves and of .xip files are macOS-only.
     """
 
     description = __doc__
@@ -279,13 +279,13 @@ class CodeSignatureVerifier(DmgMounter):
         """Return (valid, authority names) for an installer package.
 
         On macOS this runs pkgutil.
-        Elsewhere only a flat .pkg file is supported, and it is verified in Python.
+        Elsewhere only flat files are supported, and they are verified in Python.
         There a failed verification raises ProcessorError with the reason.
         """
         if sys.platform == "darwin":
             return self.pkgutil_check_signature(path)
 
-        if not (path.lower().endswith(".pkg") and os.path.isfile(path)):
+        if not (path.lower().endswith((".pkg", ".mpkg")) and os.path.isfile(path)):
             raise ProcessorError(MACOS_ONLY_MESSAGE)
         pkgsig = self._import_verifier("pkgsig")
         try:
@@ -596,12 +596,13 @@ class CodeSignatureVerifier(DmgMounter):
 
             file_extension = os.path.splitext(matched_input_path)[1]
             if sys.platform != "darwin":
-                if file_extension.lower() == ".pkg":
+                # The old .mpkg can be a flat file, just like .pkg, or a folder.
+                if file_extension.lower() in (".pkg", ".mpkg"):
                     self.process_installer_package(matched_input_path)
                     return
                 # Windows does not keep the links and file names that bundles need.
                 if (
-                    file_extension.lower() in (".mpkg", ".xip", ".dmg")
+                    file_extension.lower() in (".xip", ".dmg")
                     or sys.platform == "win32"
                 ):
                     raise ProcessorError(MACOS_ONLY_MESSAGE)

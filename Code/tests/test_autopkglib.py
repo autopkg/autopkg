@@ -334,12 +334,12 @@ class TestGetCacheDir(unittest.TestCase):
         mock_expanduser.assert_called_once_with(autopkglib.DEFAULT_USER_CACHE_DIR)
 
 
-def _ignores_case() -> bool:
+def ignores_case() -> bool:
     with tempfile.TemporaryDirectory(prefix="case") as folder:
         return os.path.exists(folder.upper())
 
 
-@unittest.skipIf(_ignores_case(), "The disk ignores case by itself")
+@unittest.skipIf(ignores_case(), "The disk ignores case by itself")
 class TestMatchPathCase(unittest.TestCase):
     """Paths in recipes work on Linux if only their case is wrong."""
 
@@ -540,6 +540,85 @@ class TestAutoPackagerRecipeCacheDir(unittest.TestCase):
                 packager.process(self._recipe(outside_dir))
 
             self.assertFalse(os.path.exists(outside_dir))
+
+
+class TestAutoPackagerUnpackedImages(unittest.TestCase):
+    """The steps of a recipe share an unpacked disk image, except on macOS."""
+
+    def _run(self, cache_dir, fail=False):
+        """Return where each of two steps that use the same image found it."""
+        from autopkglib.applefmt.dmg import Volume, unpacked_image
+
+        image = os.path.join(cache_dir, "a.dmg")
+        with open(image, "w"):
+            pass
+        used = []
+
+        class UsesImage(autopkglib.Processor):
+            input_variables = {}
+            output_variables = {}
+
+            def main(self):
+                with unpacked_image(image, self.env["RECIPE_CACHE_DIR"]) as volume:
+                    used.append(volume.path)
+                if fail and len(used) == 2:
+                    raise autopkglib.ProcessorError("no reason")
+
+        packager = autopkglib.AutoPackager(
+            SimpleNamespace(verbose=0), {"CACHE_DIR": cache_dir}
+        )
+        recipe = {
+            "Identifier": "com.example.images",
+            "Input": {},
+            "Process": [{"Processor": "UsesImage"}] * 2,
+        }
+        with (
+            patch.object(autopkglib, "get_processor", return_value=UsesImage),
+            patch(
+                "autopkglib.applefmt.dmg.unpack_image",
+                lambda path, destination: Volume(destination, []),
+            ),
+        ):
+            packager.process(recipe)
+        return used
+
+    @patch("autopkglib.is_windows", return_value=False)
+    @patch("autopkglib.is_mac", return_value=False)
+    def test_shared_and_removed(self, _is_mac, _is_windows):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            first, second = self._run(cache_dir)
+            self.assertEqual(first, second)
+            self.assertTrue(os.path.samefile(os.path.dirname(first), cache_dir))
+            self.assertEqual(
+                sorted(os.listdir(cache_dir)), ["a.dmg", "com.example.images"]
+            )
+
+    @patch("autopkglib.is_windows", return_value=False)
+    @patch("autopkglib.is_mac", return_value=False)
+    def test_removed_after_a_failure(self, _is_mac, _is_windows):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            with self.assertRaisesRegex(autopkglib.AutoPackagerError, "no reason"):
+                self._run(cache_dir, fail=True)
+            self.assertEqual(
+                sorted(os.listdir(cache_dir)), ["a.dmg", "com.example.images"]
+            )
+
+    @patch("autopkglib.is_windows", return_value=False)
+    @patch("autopkglib.is_mac", return_value=False)
+    def test_leftovers_do_not_stop_the_run(self, _is_mac, _is_windows):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            with (
+                patch("autopkglib.applefmt.dmg.remove_image", side_effect=OSError("x")),
+                patch("autopkglib.applefmt.dmg.log_err") as log_err,
+            ):
+                self._run(cache_dir)
+            self.assertIn("was not deleted: x", log_err.call_args.args[0])
+
+    @patch("autopkglib.is_mac", return_value=True)
+    def test_not_on_macos(self, _is_mac):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            first, second = self._run(cache_dir)
+            self.assertNotEqual(first, second)
 
 
 class TestAutoPackagerGithubToken(unittest.TestCase):

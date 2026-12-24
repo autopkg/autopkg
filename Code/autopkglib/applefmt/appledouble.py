@@ -5,6 +5,8 @@ They hold what a file on a Mac has besides its contents.
 macOS makes them where that cannot be stored, such as in zips and packages.
 """
 
+import contextlib
+import os
 import struct
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -14,6 +16,8 @@ __all__ = [
     "AppleDouble",
     "AppleDoubleError",
     "appledouble_path",
+    "lacks_finder_info",
+    "mark_no_finder_info",
     "read_appledouble",
     "write_appledouble",
 ]
@@ -34,6 +38,8 @@ _ATTRIBUTES_AT = _FINDER_INFO_SIZE + 2
 _ATTRIBUTES = struct.Struct(">4s4I12s2H")
 _ATTRIBUTE = struct.Struct(">2IHB")
 _MAX_ENTRIES = 16
+# An extended attribute on Linux, which copies of a folder keep.
+_NO_FINDER_INFO = "user.com.github.autopkg.no-finder-info"
 
 
 class AppleDoubleError(Exception):
@@ -75,6 +81,24 @@ def appledouble_path(path: str) -> str:
     """Return where the "._" file for a path is, with "/" between folders."""
     folder, slash, name = path.rpartition("/")
     return f"{folder}{slash}._{name}"
+
+
+def mark_no_finder_info(folder: str) -> None:
+    """Record that a folder has no Finder information on a Mac.
+
+    Without this nobody can tell, since most ways to unpack a folder leave it out.
+    """
+    # Not every system and disk has these attributes. Then it stays unknown.
+    with contextlib.suppress(AttributeError, OSError):
+        os.setxattr(folder, _NO_FINDER_INFO, b"1")
+
+
+def lacks_finder_info(folder: str) -> bool:
+    """Whether a folder is known to have no Finder information on a Mac."""
+    try:
+        return bool(os.getxattr(folder, _NO_FINDER_INFO))
+    except (AttributeError, OSError):
+        return False
 
 
 def _part(data: bytes, offset: int, length: int) -> bytes:

@@ -8,7 +8,11 @@ from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO
 
-from autopkglib.applefmt.appledouble import AppleDoubleError, read_appledouble
+from autopkglib.applefmt.appledouble import (
+    AppleDoubleError,
+    mark_no_finder_info,
+    read_appledouble,
+)
 
 __all__ = ["Entry", "TreeError", "TreeWriter", "scan_tree"]
 
@@ -38,6 +42,7 @@ class TreeWriter:
         self._links: list[tuple[str, str]] = []
         self._dirs: dict[str, tuple[int, float | None]] = {}
         self._appledouble: list[str] = []
+        self._plain_dirs: list[str] = []
 
     @staticmethod
     def _parts(path: str) -> list[str]:
@@ -111,9 +116,37 @@ class TreeWriter:
         except OSError as err:
             raise TreeError(f"Cannot write {where}: {err.strerror}") from err
 
+    def add_file(self, path: str, source: str, mode: int, mtime: float) -> None:
+        """Move a finished file to path, from a folder on the same volume."""
+        where = self._locate(path)
+        try:
+            self._clear(where)
+            os.rename(source, where)
+            os.chmod(where, mode & 0o777)
+            os.utime(where, (mtime, mtime))
+        except OSError as err:
+            raise TreeError(f"Cannot write {where}: {err.strerror}") from err
+
     def add_link(self, path: str, target: str) -> None:
         """Queue a symbolic link, which finish() creates."""
         self._links.append((self._locate(path), target))
+
+    def add_hard_link(self, path: str, target: str) -> None:
+        """Give a file that was already written another path."""
+        where, source = self._locate(path), self._locate(target)
+        try:
+            if not stat.S_ISREG(os.lstat(source).st_mode):
+                raise TreeError(
+                    f"{path!r} is a hard link to something else than a file"
+                )
+            self._clear(where)
+            os.link(source, where, follow_symlinks=False)
+        except OSError as err:
+            raise TreeError(f"Cannot create {where}: {err.strerror}") from err
+
+    def add_no_finder_info(self, path: str) -> None:
+        """Have finish() record that a folder has none, if that matters to codesign."""
+        self._plain_dirs.append(self._locate(path))
 
     def drop_appledouble(self, path: str) -> None:
         """Have finish() remove "._name" if "name" is there and needs nothing in it."""
@@ -131,6 +164,10 @@ class TreeWriter:
                 owner = os.path.join(parent, name[2:])
                 if os.path.lexists(owner) and not _matters_to_codesign(where):
                     os.unlink(where)
+            for where in self._plain_dirs:
+                # A custom icon is this file, and usually Finder information too.
+                if os.path.lexists(os.path.join(where, "Icon\r")):
+                    mark_no_finder_info(where)
             for where, (mode, mtime) in sorted(self._dirs.items(), reverse=True):
                 if mtime is not None:
                     os.utime(where, (mtime, mtime))

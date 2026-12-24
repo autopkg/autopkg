@@ -22,7 +22,16 @@ import plistlib
 import subprocess
 import sys
 
-from autopkglib import Processor, ProcessorError, is_mac, is_path_under, log, log_err
+from autopkglib import (
+    Processor,
+    ProcessorError,
+    is_mac,
+    is_path_under,
+    is_windows,
+    log,
+    log_err,
+    match_path_case,
+)
 
 __all__ = ["DmgMounter"]
 
@@ -37,6 +46,8 @@ class DmgMounter(Processor):
     def __init__(self, data=None, infile=None, outfile=None):
         super().__init__(data, infile, outfile)
         self.mounts = dict()
+        # Unpacked images, where there is no hdiutil.
+        self.unpacked = dict()
 
     def parsePathForDMG(self, pathname):
         """Helper method for working with paths that reference something
@@ -65,6 +76,10 @@ class DmgMounter(Processor):
             )
 
         mounted_path = os.path.normpath(os.path.join(mount_point, dmg_source_path))
+        found_path = match_path_case(mounted_path, os.path.normpath(mount_point))
+        if found_path != mounted_path:
+            self.output(f"Using {found_path}, which only differs in case")
+            mounted_path = found_path
         if not is_path_under(mounted_path, mount_point):
             raise ProcessorError(
                 f"DMG path '{dmg_source_path}' resolves outside the mounted image."
@@ -150,17 +165,32 @@ class DmgMounter(Processor):
 
         return has_sla
 
+    def unpack(self, pathname):
+        """Unpack image into a temporary folder, as a replacement for mounting it."""
+        from autopkglib.applefmt.dmg import DiskImageError, take_image
+
+        try:
+            image = take_image(pathname, self.env.get("RECIPE_CACHE_DIR"))
+        except (DiskImageError, OSError) as err:
+            raise ProcessorError(f"unpacking {pathname} failed: {err}") from err
+        self.unpacked[pathname] = image
+        self.mounts[pathname] = image.volume.path
+        self.output(f"Unpacked disk image {pathname}")
+        return self.mounts[pathname]
+
     def mount(self, pathname):
-        """Mount image with hdiutil."""
-        if not is_mac():
+        """Mount image with hdiutil, or unpack it with 7-Zip on Linux."""
+        if is_windows():
             raise ProcessorError(
-                "Disk image mounting is only supported on macOS. "
-                "The 'hdiutil' utility is not available on this platform."
+                "Disk image mounting is only supported on macOS and Linux."
             )
 
         # Make sure we don't try to mount something twice.
         if pathname in self.mounts:
             raise ProcessorError(f"{pathname} is already mounted")
+
+        if not is_mac():
+            return self.unpack(pathname)
 
         stdin = ""
         if self.dmg_has_sla(pathname):
@@ -213,15 +243,20 @@ class DmgMounter(Processor):
 
     def unmount(self, pathname) -> None:
         """Unmount previously mounted image."""
-        if not is_mac():
-            raise ProcessorError(
-                "Disk image unmounting is only supported on macOS. "
-                "The 'hdiutil' utility is not available on this platform."
-            )
-
         # Don't try to unmount something we didn't mount.
         if pathname not in self.mounts:
             raise ProcessorError(f"{pathname} is not mounted")
+
+        if pathname in self.unpacked:
+            from autopkglib.applefmt.dmg import release_image
+
+            try:
+                release_image(self.unpacked[pathname])
+            except OSError as err:
+                raise ProcessorError(f"unmounting {pathname} failed: {err}") from err
+            del self.unpacked[pathname]
+            del self.mounts[pathname]
+            return
 
         # Call hdiutil.
         try:

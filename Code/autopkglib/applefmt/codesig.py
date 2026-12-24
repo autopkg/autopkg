@@ -28,6 +28,7 @@ from autopkglib.applefmt.appledouble import (
     SIGNATURE_PREFIX,
     AppleDouble,
     AppleDoubleError,
+    lacks_finder_info,
     read_appledouble,
 )
 from autopkglib.applefmt.macho import (
@@ -829,10 +830,15 @@ def _check_layout(code: _Code) -> None:
             continue
         if name in (".DS_Store", *["module.map"] * versioned) and _is_data(path):
             continue
-        if name == "Icon\r":
-            # codesign allows the file, but not the Finder information that comes with
-            # it on the bundle's folder, which most ways to unpack an app leave out.
-            raise CodeSignatureError(f"{code.path} has a custom icon")
+        if name == "Icon\r" and not versioned and _is_data(path):
+            # codesign allows the file, but not the Finder information that most icons
+            # have on the app's folder. Few ways to unpack an app keep that.
+            if lacks_finder_info(top):
+                continue
+            raise CodeSignatureError(
+                f"{top} has a custom icon, and may have Finder information "
+                "that was lost when it was unpacked"
+            )
         # A framework's root has links to what has the same name in this version.
         if not (
             versioned
