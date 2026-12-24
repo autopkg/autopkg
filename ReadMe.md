@@ -42,7 +42,17 @@ Since AutoPkg 2.0, Python 2 is no longer supported. The installer linked above c
 Running on Linux
 ----------------
 
-Many recipes also work on Linux, including ones that check signatures, build packages or import packages into a Munki repo. Processors that need macOS itself, or a disk image, raise an error that says so. [Running AutoPkg on Linux](docs/Linux.md) has the steps to set it up, what differs from macOS, and what doesn't work yet.
+Most recipes also work on Linux, including ones that use disk images, check signatures, build packages or import into a Munki repo. Processors that need macOS itself raise an error that says so. The easiest way to run it is with Docker:
+
+```sh
+git clone https://github.com/autopkg/autopkg.git
+cd autopkg
+docker build -t autopkg .
+docker run --rm -v autopkg:/home/autopkg autopkg repo-add recipes
+docker run --rm -v autopkg:/home/autopkg autopkg run -v Firefox.download
+```
+
+[Running AutoPkg on Linux](docs/Linux.md) has the other ways to set it up, what differs from macOS, and what doesn't work yet.
 
 
 Usage
