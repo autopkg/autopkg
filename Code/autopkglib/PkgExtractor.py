@@ -21,8 +21,9 @@ import plistlib
 import shutil
 import subprocess
 
-from autopkglib import ProcessorError, is_path_under
+from autopkglib import ProcessorError, is_mac, is_path_under
 from autopkglib.DmgMounter import DmgMounter
+from autopkglib.PkgPayloadUnpacker import PkgPayloadUnpacker
 
 __all__ = ["PkgExtractor"]
 
@@ -79,6 +80,9 @@ class PkgExtractor(DmgMounter):
             raise ProcessorError(f"Failed to create extract_path: {err}")
 
         # Unpack payload.
+        if not is_mac():
+            PkgPayloadUnpacker.python_unpack(archive_path, extract_path)
+            return
         try:
             proc = subprocess.Popen(
                 ("/usr/bin/ditto", "-x", "-z", archive_path, extract_path),

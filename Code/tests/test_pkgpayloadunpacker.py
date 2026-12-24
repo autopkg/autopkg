@@ -19,6 +19,9 @@ from unittest.mock import MagicMock, patch
 
 from autopkglib import ProcessorError
 from autopkglib.PkgPayloadUnpacker import PkgPayloadUnpacker
+from tests import get_processor_module
+
+PkgPayloadUnpackerModule = get_processor_module(PkgPayloadUnpacker)
 
 
 def _fake_proc(returncode, stderr=""):
@@ -30,6 +33,10 @@ def _fake_proc(returncode, stderr=""):
 
 class TestPkgPayloadUnpacker(unittest.TestCase):
     def setUp(self):
+        # These cover the macOS tools. test_applefmt_unpack covers other platforms.
+        mac = patch.object(PkgPayloadUnpackerModule, "is_mac", return_value=True)
+        mac.start()
+        self.addCleanup(mac.stop)
         self.processor = PkgPayloadUnpacker()
         self.processor.env = {
             "pkg_payload_path": "/tmp/Payload",
