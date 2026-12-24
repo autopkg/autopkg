@@ -29,6 +29,7 @@ import subprocess
 import sys
 import textwrap
 import traceback
+import unicodedata
 from copy import deepcopy
 from typing import IO, Any, Iterable, Union
 
@@ -68,6 +69,40 @@ def is_path_under(path, base) -> bool:
         return os.path.commonpath([real_base, real_path]) == real_base
     except (TypeError, ValueError):
         return False
+
+
+def match_path_case(path: str, base: str) -> str:
+    """Return path as it is spelled on disk, where only its case is different.
+
+    Recipes are written on Macs, whose disks ignore case. This does the same on Linux.
+    base has to be spelled correctly, and a path that is not below it is not changed.
+    Names that do not exist stay as they are, and so do ones that match several files.
+    """
+    base = base.rstrip("/")
+    if not is_linux() or not base or not path.startswith(f"{base}/"):
+        return path
+    if os.path.lexists(path):
+        return path
+    found = base
+    parts = path[len(base) + 1 :].split("/")
+    for index, part in enumerate(parts):
+        if not os.path.lexists(os.path.join(found, part)):
+            try:
+                names = os.listdir(found)
+            except OSError:
+                break
+            wanted = _without_case(part)
+            matches = [name for name in names if _without_case(name) == wanted]
+            if len(matches) != 1:
+                break
+            parts[index] = matches[0]
+        found = os.path.join(found, parts[index])
+    return "/".join([base, *parts])
+
+
+def _without_case(name: str) -> str:
+    """Return a name as a Mac's disk compares it, however its accents are stored."""
+    return unicodedata.normalize("NFD", name).lower()
 
 
 def _normalize_dirs(dirs) -> list[str]:
@@ -1724,6 +1759,33 @@ class AutoPackager:
             # Add output variables to set.
             variables.update(set(processor_class.output_variables.keys()))
 
+    def match_case_of_paths(self, keys) -> None:
+        """Correct the case of paths in a step's input, as a Mac's disk would do."""
+        bases = [
+            self.env[key]
+            for key in ("RECIPE_CACHE_DIR", "RECIPE_DIR")
+            if key in self.env
+        ]
+
+        def corrected(value) -> Any:
+            if isinstance(value, dict):
+                return {key: corrected(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [corrected(item) for item in value]
+            if not isinstance(value, str):
+                return value
+            for base in bases:
+                path = match_path_case(value, base)
+                if path != value:
+                    if self.verbose:
+                        print(f"Using {path}, which {value} matches except for case")
+                    return path
+            return value
+
+        for key in keys:
+            if key in self.env and key not in ("RECIPE_CACHE_DIR", "RECIPE_DIR"):
+                self.env[key] = corrected(self.env[key])
+
     def process(self, recipe) -> None:
         """Process a recipe."""
         identifier = self.get_recipe_identifier(recipe)
@@ -1789,6 +1851,8 @@ class AutoPackager:
                         "run. Processing will continue."
                     )
             processor.inject(arguments)
+            if is_linux():
+                self.match_case_of_paths({*arguments, *processor.input_variables})
 
             input_dict = {}
             for key in list(processor.input_variables.keys()):
