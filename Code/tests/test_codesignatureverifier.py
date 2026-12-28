@@ -16,6 +16,7 @@
 
 import os
 import sys
+import types
 import unittest
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -43,28 +44,6 @@ class TestCodeSignatureVerifierCommon(unittest.TestCase):
         mock_log_err.assert_called_once_with(
             "WARNING: Code signature verification disabled for this recipe run."
         )
-
-    def test_main_fails_closed_on_non_macos(self):
-        """Verification requires macOS tools for both app and installer paths."""
-        processor = CodeSignatureVerifier()
-        processor.env = {
-            "input_path": "/path/to/test.pkg",
-        }
-
-        module = sys.modules[CodeSignatureVerifier.__module__]
-        with (
-            patch.object(module.sys, "platform", "linux"),
-            patch.object(module.os, "uname", create=True) as mock_uname,
-            patch.object(processor, "process_installer_package") as mock_process,
-        ):
-            with self.assertRaisesRegex(
-                ProcessorError,
-                "Code signature verification is only supported on macOS",
-            ):
-                processor.main()
-
-        mock_uname.assert_not_called()
-        mock_process.assert_not_called()
 
     def test_main_rejects_non_string_requirement(self):
         """A non-string requirement should raise before any work."""
@@ -178,6 +157,290 @@ class TestCodeSignatureVerifierCommon(unittest.TestCase):
         with patch("subprocess.Popen", side_effect=OSError(2, "missing")):
             with self.assertRaisesRegex(ProcessorError, "pkgutil execution failed"):
                 processor.pkgutil_check_signature("/path/to/test.pkg")
+
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+COMPONENT = os.path.join(HERE, "fixtures", "applefmt", "component.pkg")
+NAMES = [
+    "Software Update",
+    "Apple Software Update Certification Authority",
+    "Apple Root CA",
+]
+
+try:
+    import asn1crypto  # noqa: F401
+    import cryptography  # noqa: F401
+    from tests.applefmt_testca import make_chain, sign_package
+
+    HAS_CRYPTO = True
+except ImportError:
+    HAS_CRYPTO = False
+
+
+class _FakeSignatureError(Exception):
+    pass
+
+
+def _fake_pkgsig(names=None, error=None):
+    """Return a stand-in for autopkglib.applefmt.pkgsig."""
+    module = types.ModuleType("autopkglib.applefmt.pkgsig")
+    module.SignatureError = _FakeSignatureError
+    if error is not None:
+        module.verify_package_signature = Mock(side_effect=error)
+    else:
+        module.verify_package_signature = Mock(return_value=list(names or NAMES))
+    return module
+
+
+class TestCodeSignatureVerifierLinux(unittest.TestCase):
+    """Flat package verification on Linux, with macOS left on pkgutil."""
+
+    def setUp(self):
+        self.tmp = TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.module = sys.modules[CodeSignatureVerifier.__module__]
+
+    def _processor(self, input_path, **env):
+        processor = CodeSignatureVerifier()
+        processor.env = {"input_path": input_path, **env}
+        return processor
+
+    def _pkg(self, name="Foo.pkg"):
+        path = os.path.join(self.tmp.name, name)
+        with open(path, "wb") as handle:
+            handle.write(b"xar!")
+        return path
+
+    def _run(self, processor, pkgsig=None, uname="7.3.0-12-generic", codesig=None):
+        patches = [
+            patch.object(self.module.sys, "platform", "linux"),
+            patch.object(
+                self.module.os, "uname", return_value=("", "", uname), create=True
+            ),
+            patch.object(
+                self.module.subprocess,
+                "Popen",
+                side_effect=AssertionError("must not shell out"),
+            ),
+        ]
+        if pkgsig is not None:
+            patches.append(
+                patch.dict(sys.modules, {"autopkglib.applefmt.pkgsig": pkgsig})
+            )
+        if codesig is not None:
+            patches.append(
+                patch.dict(sys.modules, {"autopkglib.applefmt.codesig": codesig})
+            )
+        for each in patches:
+            each.start()
+            self.addCleanup(each.stop)
+        processor.main()
+
+    def test_linux_pkg_uses_python_verifier(self):
+        path = self._pkg()
+        fake = _fake_pkgsig()
+        self._run(self._processor(path, expected_authority_names=NAMES), fake)
+        fake.verify_package_signature.assert_called_once_with(
+            path, allow_signing_time=True
+        )
+
+    def test_linux_unconfirmed_signing_time_setting(self):
+        """The command line and preferences can have it as text."""
+        for value, wanted in (
+            (True, True),
+            (False, False),
+            ("True", True),
+            ("false", False),
+            ("no", False),
+            ("", False),
+            ("maybe", None),
+        ):
+            with self.subTest(value=value):
+                fake = _fake_pkgsig()
+                processor = self._processor(
+                    self._pkg(),
+                    expected_authority_names=NAMES,
+                    allow_unconfirmed_signing_time=value,
+                )
+                if wanted is None:
+                    with self.assertRaisesRegex(ProcessorError, "true or false"):
+                        self._run(processor, fake)
+                    continue
+                self._run(processor, fake)
+                args = fake.verify_package_signature.call_args
+                self.assertIs(args.kwargs["allow_signing_time"], wanted)
+
+    def test_linux_mismatched_names_raises(self):
+        fake = _fake_pkgsig(["Other", "Apple Root CA"])
+        processor = self._processor(self._pkg(), expected_authority_names=NAMES)
+        with self.assertRaisesRegex(ProcessorError, "Mismatch in authority names"):
+            self._run(processor, fake)
+
+    def test_linux_verifier_failure_raises(self):
+        fake = _fake_pkgsig(error=_FakeSignatureError("TOC checksum does not match"))
+        processor = self._processor(self._pkg(), expected_authority_names=NAMES)
+        with self.assertRaisesRegex(
+            ProcessorError, "Code signature verification failed"
+        ) as ctx:
+            self._run(processor, fake)
+        # The reason is in the error itself, not only in verbose output.
+        self.assertIn("TOC checksum does not match", str(ctx.exception))
+        self.assertIn("DISABLE_CODE_SIGNATURE_VERIFICATION", str(ctx.exception))
+
+    def _app(self, **env):
+        path = os.path.join(self.tmp.name, "Foo.app")
+        os.makedirs(path, exist_ok=True)
+        return self._processor(path, requirement="identifier x", **env)
+
+    def test_linux_app_uses_python_verifier(self):
+        for env, strict, deep in (
+            ({}, True, True),
+            ({"strict_verification": None}, True, True),
+            ({"strict_verification": False}, False, True),
+            ({"deep_verification": False}, True, False),
+        ):
+            fake = Mock(CodeSignatureError=_FakeSignatureError)
+            fake.verify_code_signature.return_value = NAMES
+            processor = self._app(**env)
+            with self.subTest(env=env):
+                self._run(processor, codesig=fake)
+                fake.verify_code_signature.assert_called_once_with(
+                    processor.env["input_path"],
+                    "identifier x",
+                    strict=strict,
+                    deep=deep,
+                )
+
+    def test_linux_app_in_a_disk_image(self):
+        fake = Mock(CodeSignatureError=_FakeSignatureError)
+        fake.verify_code_signature.return_value = NAMES
+        processor = self._app()
+        processor.env["input_path"] = "/x/Foo.dmg/F*.app"
+        with patch.object(processor, "mount", return_value=self.tmp.name) as mount:
+            with patch.object(processor, "unmount_if_mounted") as unmount:
+                self._run(processor, codesig=fake)
+        mount.assert_called_once_with("/x/Foo.dmg")
+        unmount.assert_called_once_with("/x/Foo.dmg")
+        path = fake.verify_code_signature.call_args.args[0]
+        self.assertEqual(path, os.path.join(self.tmp.name, "Foo.app"))
+
+    def test_linux_app_failure_raises_with_the_reason(self):
+        fake = Mock(CodeSignatureError=_FakeSignatureError)
+        fake.verify_code_signature.side_effect = _FakeSignatureError("a.txt was added")
+        with self.assertRaisesRegex(
+            ProcessorError, "Code signature verification failed: a.txt was added"
+        ):
+            self._run(self._app(), codesig=fake)
+
+    def test_windows_app_raises_macos_only(self):
+        with patch.object(self.module.sys, "platform", "win32"):
+            with self.assertRaisesRegex(ProcessorError, "only supported on macOS"):
+                self._app().main()
+
+    def test_linux_app_needs_a_requirement(self):
+        fake = Mock(CodeSignatureError=_FakeSignatureError)
+        processor = self._app()
+        del processor.env["requirement"]
+        with self.assertRaisesRegex(ProcessorError, "No 'requirement' set"):
+            self._run(processor, codesig=fake)
+        fake.verify_code_signature.assert_not_called()
+
+    def test_linux_app_refuses_additional_arguments(self):
+        """They could make codesign stricter, so they are not ignored."""
+        fake = Mock(CodeSignatureError=_FakeSignatureError)
+        processor = self._app(codesign_additional_arguments=["--check-notarization"])
+        with self.assertRaisesRegex(ProcessorError, "only supported on macOS"):
+            self._run(processor, codesig=fake)
+        fake.verify_code_signature.assert_not_called()
+
+    def test_linux_xip_and_dmg_raise_macos_only(self):
+        for name in ("Foo.xip", "Foo.dmg"):
+            processor = self._processor(self._pkg(name), expected_authority_names=NAMES)
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(
+                    ProcessorError, "only supported on macOS"
+                ) as ctx:
+                    self._run(processor, _fake_pkgsig())
+                self.assertIn("DISABLE_CODE_SIGNATURE_VERIFICATION", str(ctx.exception))
+
+    def test_linux_bundle_pkg_directory_raises(self):
+        for name in ("Foo.pkg", "Foo.mpkg"):
+            path = os.path.join(self.tmp.name, name)
+            os.mkdir(path)
+            fake = _fake_pkgsig()
+            processor = self._processor(path, expected_authority_names=NAMES)
+            with self.subTest(name=name):
+                with self.assertRaisesRegex(ProcessorError, "only supported on macOS"):
+                    self._run(processor, fake)
+                fake.verify_package_signature.assert_not_called()
+
+    def test_linux_flat_mpkg_is_verified_like_a_pkg(self):
+        fake = _fake_pkgsig()
+        path = self._pkg("Foo.mpkg")
+        self._run(self._processor(path, expected_authority_names=NAMES), fake)
+        fake.verify_package_signature.assert_called_once()
+
+    def test_linux_skips_darwin_version_check(self):
+        processor = self._processor(self._pkg(), expected_authority_names=NAMES)
+        fake = _fake_pkgsig()
+        with patch.object(processor, "output") as output:
+            self._run(processor, fake, uname="7.3.0-12-generic")
+        fake.verify_package_signature.assert_called_once()
+        for call in output.call_args_list:
+            self.assertNotIn("10.6", call.args[0])
+
+    def test_linux_missing_dependencies_raise_clearly(self):
+        processor = self._processor(self._pkg(), expected_authority_names=NAMES)
+        # A None entry in sys.modules makes the import raise ImportError.
+        with patch.dict(sys.modules, {"autopkglib.applefmt.pkgsig": None}):
+            with self.assertRaises(ProcessorError) as ctx:
+                self._run(processor)
+        message = str(ctx.exception)
+        self.assertIn("cryptography", message)
+        self.assertIn("asn1crypto", message)
+        self.assertIn("Running on Linux", message)
+
+    def test_darwin_still_uses_pkgutil(self):
+        processor = self._processor(self._pkg(), expected_authority_names=NAMES)
+        sentinel = _fake_pkgsig()
+        with (
+            patch.object(self.module.sys, "platform", "darwin"),
+            patch.object(
+                self.module.os, "uname", return_value=("", "", "23.0.0"), create=True
+            ),
+            patch.dict(sys.modules, {"autopkglib.applefmt.pkgsig": sentinel}),
+            patch.object(
+                processor, "pkgutil_check_signature", return_value=(True, NAMES)
+            ) as pkgutil,
+        ):
+            processor.main()
+        pkgutil.assert_called_once()
+        sentinel.verify_package_signature.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "linux" and HAS_CRYPTO, "Linux end-to-end")
+    def test_linux_end_to_end_with_test_ca(self):
+        chain = make_chain(names=NAMES)
+        signed = os.path.join(self.tmp.name, "signed.pkg")
+        sign_package(COMPONENT, signed, chain)
+        processor = self._processor(signed, expected_authority_names=NAMES)
+        with patch(
+            "autopkglib.applefmt.pkgsig.apple_root_ders",
+            return_value=[chain.root_der],
+        ):
+            processor.main()
+
+    @unittest.skipUnless(sys.platform == "linux" and HAS_CRYPTO, "Linux end-to-end")
+    def test_linux_end_to_end_unsigned_fails(self):
+        chain = make_chain(names=NAMES)
+        processor = self._processor(COMPONENT, expected_authority_names=NAMES)
+        with patch(
+            "autopkglib.applefmt.pkgsig.apple_root_ders",
+            return_value=[chain.root_der],
+        ):
+            with self.assertRaisesRegex(
+                ProcessorError, "Code signature verification failed: .* is not signed"
+            ):
+                processor.main()
 
 
 @unittest.skipUnless(sys.platform == "darwin", "macOS codesign utility only")

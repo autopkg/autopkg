@@ -24,7 +24,9 @@ __all__ = ["FlatPkgPacker"]
 
 
 class FlatPkgPacker(Processor):
-    """Flatten an expanded package using pkgutil."""
+    """Flatten an expanded package using pkgutil.
+
+    Off macOS this is done in Python."""
 
     description = __doc__
     lifecycle = {"introduced": "0.2.4"}
@@ -40,13 +42,22 @@ class FlatPkgPacker(Processor):
     }
     output_variables = {}
 
+    @staticmethod
+    def python_flatten(source_dir, dest_pkg):
+        """Flattens a package without pkgutil"""
+        from autopkglib.applefmt.pkg import flatten_package
+        from autopkglib.applefmt.xar import XarError
+
+        try:
+            flatten_package(source_dir, dest_pkg)
+        except XarError as err:
+            raise ProcessorError(f"{err} flattening {source_dir}") from err
+
     def flatten(self, source_dir, dest_pkg):
         """Flattens a previously expanded flat package"""
         if not is_mac():
-            raise ProcessorError(
-                "Flat package packing is only supported on macOS. "
-                "The 'pkgutil' utility is not available on this platform."
-            )
+            self.python_flatten(source_dir, dest_pkg)
+            return
 
         try:
             subprocess.check_call(

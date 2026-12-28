@@ -29,7 +29,9 @@ __all__ = ["FlatPkgUnpacker"]
 
 class FlatPkgUnpacker(DmgMounter):
     """Expands a flat package using pkgutil or xar.
-    For xar it also optionally skips extracting the payload."""
+    For xar it also optionally skips extracting the payload.
+
+    Off macOS the same is done in Python, without either tool."""
 
     description = __doc__
     lifecycle = {"introduced": "0.1.0"}
@@ -75,12 +77,6 @@ class FlatPkgUnpacker(DmgMounter):
 
     def unpack_flat_pkg(self) -> None:
         """Unpacks a flat package using either xar or pkgutil"""
-        if not is_mac():
-            raise ProcessorError(
-                "Flat package unpacking is only supported on macOS. "
-                "The 'pkgutil' and 'xar' utilities are not available on this platform."
-            )
-
         # Create the directory if needed.
         if not os.path.exists(self.env["destination_path"]):
             try:
@@ -107,6 +103,10 @@ class FlatPkgUnpacker(DmgMounter):
 
     def xar_expand(self) -> None:
         """Uses xar to expand an archive"""
+        if not is_mac():
+            self.python_expand()
+            return
+
         try:
             xarcmd = [
                 "/usr/bin/xar",
@@ -142,6 +142,10 @@ class FlatPkgUnpacker(DmgMounter):
                     f"Can't remove {self.env['destination_path']}: {err.strerror}"
                 )
 
+        if not is_mac():
+            self.python_expand()
+            return
+
         try:
             pkgutilcmd = [
                 "/usr/sbin/pkgutil",
@@ -162,6 +166,23 @@ class FlatPkgUnpacker(DmgMounter):
                 f"extraction of {self.env['flat_pkg_path']} with pkgutil failed: "
                 f"{stderr}"
             )
+
+    def python_expand(self) -> None:
+        """Expands the package in Python, as xar or pkgutil would"""
+        from autopkglib.applefmt.cpio import CpioError
+        from autopkglib.applefmt.pkg import expand_flat_package, extract_xar
+        from autopkglib.applefmt.xar import XarError
+
+        destination = self.env["destination_path"]
+        try:
+            if self.env.get("skip_payload"):
+                extract_xar(self.source_path, destination, exclude="Payload")
+            else:
+                expand_flat_package(self.source_path, destination)
+        except (CpioError, XarError, OSError) as err:
+            raise ProcessorError(
+                f"extraction of {self.env['flat_pkg_path']} failed: {err}"
+            ) from err
 
     def main(self) -> None:
         # Check if we're trying to copy something inside a dmg.

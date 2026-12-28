@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file. This projec
 
 ## [3.0.1](https://github.com/autopkg/autopkg/compare/v3.0.0...HEAD) (Unreleased)
 
+### Running on Linux
+
+Most recipes now work on Linux. [Running AutoPkg on Linux](docs/Linux.md) has the setup, the differences from macOS and the known gaps. On macOS, these processors still use Apple's and Munki's tools.
+
+- `CodeSignatureVerifier` verifies flat packages, apps, other bundles and command line tools, with Apple's root certificates pinned in AutoPkg. With the new `allow_unconfirmed_signing_time` input variable set to `False`, an expired certificate counts only with a trusted timestamp.
+- `FlatPkgUnpacker`, `PkgPayloadUnpacker`, `PkgExtractor` and `FlatPkgPacker` unpack and pack flat packages.
+- `PkgCreator` and `AppPkgCreator` build packages, without `autopkgserver` or root.
+- Custom processors can use the new `autopkglib.applefmt.product` module to make product archives, as `productbuild --distribution` does.
+- `MunkiImporter` imports flat packages and disk images into a `FileRepo` repo, and `MunkiInfoCreator` and `MunkiInstallsItemsCreator` work without Munki's tools. `MunkiSetDefaultCatalog` leaves the pkginfo alone instead of failing with a `NameError`.
+- Every processor that reads from a disk image works, with 7-Zip 25.01 or later, and `hfstar` and `apfs-tool` if they are installed.
+- `DmgCreator` makes APFS and HFS+ images. The new `dmg_tool` input variable picks the program for HFS+.
+- `StopProcessingIf` evaluates predicates with the `moof` library, which gives the same results as macOS. This works on Windows too.
+- There is a `Dockerfile` with everything that AutoPkg needs.
+- Paths in recipes that differ from the real ones only in upper and lower case are found.
+- Downloads work from servers that leave out part of their certificate chain.
+- `cryptography` and `asn1crypto` are new requirements, on Linux only. `moof` is a new one on Linux and Windows. `cryptography`, `moof` and `pytokens` are installed from prebuilt wheels.
+
+### Packages on Windows
+
+These used to raise an error on Windows, and now work there: unpacking and packing flat packages, importing them with `MunkiImporter`, and checking their signatures (after `pip install cryptography asn1crypto`).
+
+### Changes on macOS
+
+- `MunkiInstallsItemsCreator` accepts any dictionary for `version_comparison_key`. A plain Python dictionary used to be ignored.
+- `Unarchiver` is stricter when `USE_PYTHON_NATIVE_EXTRACTOR` is set. Members and links that would end up outside the destination are refused, and so are tar archives on a Python without `tarfile`'s data filter (before 3.10.12 or 3.11.4). Zips keep their symlinks and permissions.
+
 ### Changed
 
 - Bumped certifi module to 2026.10.19, along with black, setuptools, and virtualenv and its dependencies.

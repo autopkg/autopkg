@@ -30,13 +30,29 @@ Installation
 
 Install the [latest release](https://github.com/autopkg/autopkg/releases/latest).
 
-AutoPkg requires macOS, and Git is highly recommended to have installed so that autopkg can use git to can manage recipe repositories. Knowledge of Git itself is not required.
+AutoPkg requires macOS (parts of it also run on Linux, see [Running on Linux](#running-on-linux)), and Git is highly recommended to have installed so that autopkg can use git to can manage recipe repositories. Knowledge of Git itself is not required.
 
 AutoPkg is tested on the current macOS release. It may work on older releases, but is not actively tested on older releases.
 
 Git can be installed via Apple's command-line developer tools package, which can be prompted for installation by simply typing 'git' in a Terminal window.
 
 Since AutoPkg 2.0, Python 2 is no longer supported. The installer linked above contains a bundled version of Python 3 and all needed dependencies.
+
+
+Running on Linux
+----------------
+
+Most recipes also work on Linux, including ones that use disk images, check signatures, build packages or import into a Munki repo. Processors that need macOS itself raise an error that says so. The easiest way to run it is with Docker:
+
+```sh
+git clone https://github.com/autopkg/autopkg.git
+cd autopkg
+docker build -t autopkg .
+docker run --rm -v autopkg:/home/autopkg autopkg repo-add recipes
+docker run --rm -v autopkg:/home/autopkg autopkg run -v Firefox.download
+```
+
+[Running AutoPkg on Linux](docs/Linux.md) has the other ways to set it up, what differs from macOS, and what doesn't work yet.
 
 
 Usage

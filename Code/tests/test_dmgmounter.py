@@ -22,7 +22,13 @@ import unittest
 from unittest.mock import patch
 
 from autopkglib import ProcessorError
+from autopkglib.applefmt.dmg import DiskImageError, Volume, keep_images
+from autopkglib.Copier import Copier
 from autopkglib.DmgMounter import DmgMounter
+from autopkglib.FileFinder import FileFinder
+from tests import get_processor_module
+from tests.test_applefmt_dmg import has_7zip
+from tests.test_autopkglib import ignores_case
 
 
 class TestDmgMounterPathConfinement(unittest.TestCase):
@@ -55,6 +61,23 @@ class TestDmgMounterPathConfinement(unittest.TestCase):
             self.processor.path_in_mount(self.mount_point, "App/Test.app"),
             os.path.join(self.mount_point, "App", "Test.app"),
         )
+
+    @unittest.skipIf(ignores_case(), "The disk ignores case by itself")
+    def test_path_in_mount_with_the_wrong_case(self):
+        app = os.path.join(self.mount_point, "AFFiNE.app")
+        os.makedirs(os.path.join(app, "Contents"))
+        self.processor.env = {}
+        find = self.processor.path_in_mount
+        self.assertEqual(find(self.mount_point, "Affine.app"), app)
+        self.assertEqual(
+            find(self.mount_point, "Affine.app/contents/x"), f"{app}/Contents/x"
+        )
+        _, matches = self.processor.glob_paths_in_mount(self.mount_point, "affine.app")
+        self.assertEqual(matches, [app])
+        # A link that leads out of the image is still refused.
+        os.symlink(self.outside_dir, os.path.join(self.mount_point, "Link"))
+        with self.assertRaises(ProcessorError):
+            find(self.mount_point, "link/outside.pkg")
 
     def test_path_in_mount_rejects_parent_reference(self):
         with self.assertRaises(ProcessorError):
@@ -117,6 +140,107 @@ class TestDmgMounterPathConfinement(unittest.TestCase):
             with self.assertRaises(ProcessorError) as ctx:
                 self.processor.unmount_if_mounted("/path/to/image.dmg")
         self.assertIs(ctx.exception, unmount_error)
+
+
+FIXTURES = os.path.join(os.path.dirname(__file__), "fixtures", "dmg")
+
+
+@unittest.skipIf(sys.platform == "win32", "Disk images are not supported on Windows")
+@patch.object(get_processor_module("DmgMounter"), "is_mac", return_value=False)
+class TestUnpackInsteadOfMount(unittest.TestCase):
+    """What DmgMounter does where there is no hdiutil."""
+
+    def setUp(self):
+        self.cache = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.cache)
+        self.processor = DmgMounter(data={"RECIPE_CACHE_DIR": self.cache})
+
+    def fake_unpack(self, _path, destination):
+        """Unpack an image with a read-only folder and a link that leads outside."""
+        root = os.path.join(destination, "Volume")
+        os.makedirs(os.path.join(root, "locked"))
+        with open(os.path.join(root, "locked", "file"), "w"):
+            pass
+        os.symlink("/", os.path.join(root, "link"))
+        os.chmod(os.path.join(root, "locked"), 0o500)
+        return Volume(root, ["link", "locked"])
+
+    def test_mount_and_unmount_repeatedly(self, _is_mac):
+        with patch("autopkglib.applefmt.dmg.unpack_image", self.fake_unpack):
+            for _ in range(2):
+                root = self.processor.mount("a.dmg")
+                self.assertTrue(os.path.exists(os.path.join(root, "locked", "file")))
+                self.assertEqual(os.path.commonpath([root, self.cache]), self.cache)
+                with self.assertRaisesRegex(ProcessorError, "already mounted"):
+                    self.processor.mount("a.dmg")
+                self.processor.unmount("a.dmg")
+                self.assertEqual(os.listdir(self.cache), [])
+        with self.assertRaisesRegex(ProcessorError, "is not mounted"):
+            self.processor.unmount("a.dmg")
+
+    def test_steps_of_a_recipe_share_an_image(self, _is_mac):
+        image = os.path.join(self.cache, "a.dmg")
+        with open(image, "w"):
+            pass
+        with patch("autopkglib.applefmt.dmg.unpack_image", self.fake_unpack):
+            with keep_images(self.cache):
+                roots = set()
+                for processor in (self.processor, DmgMounter(data={})):
+                    roots.add(processor.mount(image))
+                    processor.unmount(image)
+                self.assertEqual(len(roots), 1)
+        self.assertEqual(os.listdir(self.cache), ["a.dmg"])
+
+    def test_failure_leaves_nothing(self, _is_mac):
+        def fail(path, destination):
+            self.fake_unpack(path, destination)
+            raise DiskImageError("no reason")
+
+        with patch("autopkglib.applefmt.dmg.unpack_image", fail):
+            with self.assertRaisesRegex(
+                ProcessorError, "unpacking a.dmg failed: no reason"
+            ):
+                self.processor.mount("a.dmg")
+        self.assertEqual(os.listdir(self.cache), [])
+        self.assertEqual(self.processor.mounts, {})
+
+    def test_no_cache_folder(self, _is_mac):
+        self.processor.env = {}
+        with patch("autopkglib.applefmt.dmg.unpack_image", self.fake_unpack):
+            root = self.processor.mount("a.dmg")
+            self.processor.unmount("a.dmg")
+        self.assertFalse(os.path.exists(root))
+
+    def test_windows_is_refused(self, _is_mac):
+        with patch.object(
+            get_processor_module("DmgMounter"), "is_windows", return_value=True
+        ):
+            with self.assertRaisesRegex(ProcessorError, "only supported on macOS"):
+                self.processor.mount("a.dmg")
+
+    def test_processors_read_from_an_image(self, _is_mac):
+        if not has_7zip():
+            self.skipTest("Requires 7-Zip 25.01 or later")
+        image = os.path.join(FIXTURES, "hfs-zlib.dmg")
+        copy = os.path.join(self.cache, "copy")
+        env = {
+            "RECIPE_CACHE_DIR": self.cache,
+            "source_path": f"{image}/Folder/a.*",
+            "destination_path": copy,
+        }
+        Copier(data=env).main()
+        with open(copy) as f:
+            self.assertEqual(f.read(), "hello\n")
+        finder = FileFinder(
+            data={
+                "RECIPE_CACHE_DIR": self.cache,
+                "find_method": "glob",
+                "pattern": f"{image}/Fold*/r?n",
+            }
+        )
+        finder.main()
+        self.assertEqual(finder.env["dmg_found_filename"], "Folder/run")
+        self.assertEqual(os.listdir(self.cache), ["copy"])
 
 
 if __name__ == "__main__":

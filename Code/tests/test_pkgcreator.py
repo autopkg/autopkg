@@ -25,12 +25,19 @@ from unittest.mock import MagicMock, patch
 
 from autopkglib import ProcessorError
 from autopkglib.PkgCreator import PkgCreator
+from tests import get_processor_module
 
 
 class TestPkgCreator(unittest.TestCase):
     """Test class for PkgCreator Processor."""
 
     def setUp(self):
+        # These cover autopkgserver. test_pythonpackager.py covers building in Python.
+        mac = patch.object(
+            get_processor_module(PkgCreator), "is_mac", return_value=True
+        )
+        mac.start()
+        self.addCleanup(mac.stop)
         self.maxDiff: int = 100000
         self.tmp_dir = TemporaryDirectory()
         self.good_env: dict[str, Any] = {

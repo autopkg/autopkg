@@ -23,6 +23,22 @@ from autopkglib.MunkiSetDefaultCatalog import MunkiSetDefaultCatalog
 _MunkiSetDefaultCatalog_mod = sys.modules[MunkiSetDefaultCatalog.__module__]
 
 
+class TestMunkiSetDefaultCatalogOffMacOS(unittest.TestCase):
+    """munkiimport's preferences only exist on macOS."""
+
+    def test_leaves_pkginfo_alone(self):
+        for env, expected in (({}, {}), ({"pkginfo": {"name": "a"}}, {"name": "a"})):
+            processor = MunkiSetDefaultCatalog()
+            processor.env = env
+            with (
+                patch.object(_MunkiSetDefaultCatalog_mod, "is_mac", return_value=False),
+                patch.object(processor, "output") as output,
+            ):
+                processor.main()
+            self.assertEqual(processor.env["pkginfo"], expected)
+            self.assertIn("only exist on macOS", output.call_args[0][0])
+
+
 @unittest.skipUnless(sys.platform == "darwin", "Munki is macOS-only")
 class TestMunkiSetDefaultCatalog(unittest.TestCase):
     """Test class for MunkiSetDefaultCatalog Processor."""

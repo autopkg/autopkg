@@ -1,0 +1,4 @@
+--no-binary :all:
+--only-binary cryptography
+--only-binary moof
+--only-binary pytokens

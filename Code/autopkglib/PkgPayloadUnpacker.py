@@ -20,13 +20,15 @@ import os
 import shutil
 import subprocess
 
-from autopkglib import Processor, ProcessorError
+from autopkglib import Processor, ProcessorError, is_mac
 
 __all__ = ["PkgPayloadUnpacker"]
 
 
 class PkgPayloadUnpacker(Processor):
-    """Unpacks a package payload."""
+    """Unpacks a package payload.
+
+    Off macOS this is done in Python, for any payload but an Apple Archive."""
 
     description = __doc__
     lifecycle = {"introduced": "0.1.0"}
@@ -69,6 +71,16 @@ class PkgPayloadUnpacker(Processor):
                         os.unlink(path)
                 except OSError as err:
                     raise ProcessorError(f"Can't remove {path}: {err.strerror}")
+
+        if not is_mac():
+            self.python_unpack(
+                self.env["pkg_payload_path"], self.env["destination_path"]
+            )
+            self.output(
+                f"Unpacked {self.env['pkg_payload_path']} "
+                f"to {self.env['destination_path']}"
+            )
+            return
 
         # set an error string when ditto or aa fail
         ditto_error = ""
@@ -131,6 +143,17 @@ class PkgPayloadUnpacker(Processor):
         self.output(
             f"Unpacked {self.env['pkg_payload_path']} to {self.env['destination_path']}"
         )
+
+    @staticmethod
+    def python_unpack(archive: str, destination: str) -> None:
+        """Unpacks a payload in Python, giving the files that ditto would"""
+        from autopkglib.applefmt.cpio import CpioError, extract_archive
+
+        try:
+            with open(archive, "rb") as f:
+                extract_archive(f, destination, drop_appledouble=True)
+        except (CpioError, OSError) as err:
+            raise ProcessorError(f"extraction of {archive} failed: {err}") from err
 
     def main(self) -> None:
         self.unpack_pkg_payload()

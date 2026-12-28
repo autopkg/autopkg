@@ -31,6 +31,10 @@ class TestPkgExtractor(unittest.TestCase):
     """Tests for PkgExtractor."""
 
     def setUp(self):
+        # These cover the macOS tools. test_applefmt_unpack covers other platforms.
+        mac = patch.object(PkgExtractorModule, "is_mac", return_value=True)
+        mac.start()
+        self.addCleanup(mac.stop)
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.processor = PkgExtractor()
 

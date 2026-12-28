@@ -22,13 +22,15 @@ import shutil
 import subprocess
 import tempfile
 
-from autopkglib import Processor, ProcessorError
+from autopkglib import Processor, ProcessorError, is_mac
 
 __all__ = ["MunkiInfoCreator"]
 
 
 class MunkiInfoCreator(Processor):
-    """Creates a pkginfo file for a munki package."""
+    """Creates a pkginfo file for a munki package.
+
+    Off macOS this is done in Python, for flat packages and disk images."""
 
     description = __doc__
     lifecycle = {"introduced": "0.1.0"}
@@ -46,7 +48,25 @@ class MunkiInfoCreator(Processor):
     }
     output_variables = {"munki_info": {"description": "The pkginfo property list."}}
 
-    def main(self) -> None:
+    def python_pkginfo(self) -> dict:
+        """Makes a pkginfo without Munki's tools."""
+        from autopkglib.munkipkginfo import PkginfoError, make_pkginfo
+
+        options = ("displayname", "description", "catalog")
+        try:
+            return make_pkginfo(
+                self.env["pkg_path"],
+                [f"--{name}={self.env[name]}" for name in options if name in self.env],
+                folder=self.env.get("RECIPE_CACHE_DIR"),
+                log=lambda message: self.output(f"WARNING: {message}"),
+            )
+        except PkginfoError as err:
+            raise ProcessorError(
+                f"creating pkginfo for {self.env['pkg_path']} failed: {err}"
+            ) from err
+
+    def makepkginfo(self) -> dict:
+        """Calls makepkginfo to make a pkginfo."""
         # Wrap in a try/finally so the temp_path is always removed.
         temp_path = None
         try:
@@ -105,12 +125,15 @@ class MunkiInfoCreator(Processor):
 
         # Read output plist.
         try:
-            output = plistlib.loads(stdout)
+            return plistlib.loads(stdout)
         except Exception as err:
             raise ProcessorError(
                 f"makepkginfo output for {self.env['pkg_path']} could not be "
                 f"parsed as a plist: {err}"
             ) from err
+
+    def main(self) -> None:
+        output = self.makepkginfo() if is_mac() else self.python_pkginfo()
 
         # Set version and name.
         if "version" in self.env:

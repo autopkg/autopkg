@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="1">
+    <options hostArchitectures="arm64,x86_64"/>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.example.comp"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.example.comp" visible="false">
+        <pkg-ref id="com.example.comp"/>
+    </choice>
+    <pkg-ref id="com.example.comp" version="1.0" installKBytes="4" auth="Root">component.pkg</pkg-ref>
+</installer-gui-script>

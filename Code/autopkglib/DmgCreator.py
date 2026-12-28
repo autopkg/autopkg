@@ -19,7 +19,7 @@
 import os
 import subprocess
 
-from autopkglib import Processor, ProcessorError, is_mac
+from autopkglib import Processor, ProcessorError, is_linux, is_mac
 
 __all__ = ["DmgCreator"]
 
@@ -29,7 +29,10 @@ DEFAULT_ZLIB_LEVEL = 5
 
 
 class DmgCreator(Processor):
-    """Creates a disk image from a directory."""
+    """Creates a disk image from a directory.
+
+    On Linux other programs do this, and docs/Linux.md says which ones.
+    """
 
     description = __doc__
     lifecycle = {"introduced": "0.1.0"}
@@ -41,14 +44,19 @@ class DmgCreator(Processor):
         "dmg_path": {"required": True, "description": "The dmg to be created."},
         "dmg_format": {
             "required": False,
-            "description": (f"The dmg format. Defaults to {DEFAULT_DMG_FORMAT}."),
-            "default": DEFAULT_DMG_FORMAT,
+            "description": (
+                f"The dmg format. Defaults to {DEFAULT_DMG_FORMAT}, and on Linux to "
+                "UDZO for every tool except apfs-tool."
+            ),
+            # The default on Linux depends on the tool, so it is chosen later.
+            **({} if is_linux() else {"default": DEFAULT_DMG_FORMAT}),
         },
         "dmg_filesystem": {
             "required": False,
             "description": (
                 f"The dmg filesystem. Defaults to {DEFAULT_DMG_FILESYSTEM}. "
-                "Note: APFS requires macOS 10.13 or later to mount."
+                "Note: APFS requires macOS 10.13 or later to mount. "
+                "On Linux it can be APFS or HFS+."
             ),
             "default": DEFAULT_DMG_FILESYSTEM,
         },
@@ -73,15 +81,43 @@ class DmgCreator(Processor):
                 "defined."
             ),
         },
+        "dmg_tool": {
+            "required": False,
+            "description": (
+                "The program that makes the disk image on Linux. For HFS+: "
+                "'libdmg-hfsplus' (the default) or 'fstool'. APFS is always made with "
+                "'apfs-tool'. Not used on macOS."
+            ),
+        },
     }
     output_variables = {}
 
-    def main(self) -> None:
-        if not is_mac():
-            raise ProcessorError(
-                "DMG creation is only supported on macOS. "
-                "The 'hdiutil' utility is not available on this platform."
+    def create_without_hdiutil(self, filesystem: str, zlib_level: int) -> None:
+        """Make the image with other tools, which are more limited."""
+        from autopkglib.applefmt.dmg import DiskImageError
+        from autopkglib.applefmt.dmgwriter import create_image
+
+        megabytes = self.env.get("dmg_megabytes")
+        try:
+            notes = create_image(
+                self.env["dmg_root"],
+                self.env["dmg_path"],
+                filesystem,
+                self.env.get("dmg_format"),
+                self.env.get("dmg_tool"),
+                zlib_level,
+                int(megabytes) if megabytes else None,
             )
+        except (DiskImageError, ValueError) as err:
+            raise ProcessorError(
+                f"creation of {self.env['dmg_path']} failed: {err}"
+            ) from err
+        for note in notes:
+            self.output(f"WARNING: {note}")
+
+    def main(self) -> None:
+        if not is_mac() and not is_linux():
+            raise ProcessorError("DMG creation is only supported on macOS and Linux.")
 
         # Remove existing dmg if it exists.
         if os.path.exists(self.env["dmg_path"]):
@@ -138,6 +174,14 @@ class DmgCreator(Processor):
                 f"dmg filesystem '{dmg_filesystem}' is invalid. Must be one of: "
                 f"{', '.join(valid_filesystems)}."
             )
+
+        if not is_mac():
+            self.create_without_hdiutil(dmg_filesystem, zlib_level)
+            self.output(
+                f"Created {dmg_filesystem} dmg from {self.env['dmg_root']} "
+                f"at {self.env['dmg_path']}"
+            )
+            return
 
         # Build a command for hdiutil.
         cmd = [

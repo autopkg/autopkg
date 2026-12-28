@@ -334,6 +334,88 @@ class TestGetCacheDir(unittest.TestCase):
         mock_expanduser.assert_called_once_with(autopkglib.DEFAULT_USER_CACHE_DIR)
 
 
+def ignores_case() -> bool:
+    with tempfile.TemporaryDirectory(prefix="case") as folder:
+        return os.path.exists(folder.upper())
+
+
+@unittest.skipIf(ignores_case(), "The disk ignores case by itself")
+class TestMatchPathCase(unittest.TestCase):
+    """Paths in recipes work on Linux if only their case is wrong."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = os.path.join(folder.name, "Base")
+        for path in (
+            "unpack/App.pkg/Payload",
+            "App/Sourcetree.app/Contents/Info.plist",
+            "both/file",
+            "both/FILE",
+            "caf\u00e9/x",
+        ):
+            path = os.path.join(self.base, path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8"):
+                pass
+
+    def match(self, path):
+        base = self.base
+        return autopkglib.match_path_case(f"{base}/{path}", base)[len(base) + 1 :]
+
+    def test_paths(self):
+        for path, wanted in (
+            ("unpack/App.pkg/payload", "unpack/App.pkg/Payload"),
+            ("Unpack/app.PKG/PAYLOAD", "unpack/App.pkg/Payload"),
+            ("App//SourceTree.app/contents/", "App//Sourcetree.app/Contents/"),
+            ("App/SourceTree.app/New/File", "App/Sourcetree.app/New/File"),
+            ("app/*.app/contents", "App/*.app/contents"),
+            ("unpack/app.pkg/payload/x", "unpack/App.pkg/Payload/x"),
+            ("App/./Sourcetree.APP", "App/./Sourcetree.app"),
+            ("CAFE\u0301/X", "caf\u00e9/x"),
+        ):
+            with self.subTest(path):
+                self.assertEqual(self.match(path), wanted)
+
+    def test_paths_that_stay_the_same(self):
+        for path in ("unpack/App.pkg", "none/x", "both/File", "both/file", ""):
+            with self.subTest(path):
+                self.assertEqual(self.match(path), path)
+        for path in (f"{self.base}x/UNPACK", "unpack/app.pkg", "/USR", ""):
+            with self.subTest(path):
+                self.assertEqual(autopkglib.match_path_case(path, self.base), path)
+        with patch.object(autopkglib, "is_linux", return_value=False):
+            self.assertEqual(self.match("UNPACK"), "UNPACK")
+
+    def test_steps_get_the_real_paths(self):
+        seen = {}
+
+        class Reader(autopkglib.Processor):
+            input_variables = {"from_input": {"required": False}}
+            output_variables = {}
+
+            def main(self):
+                seen.update(self.env)
+
+        cache = os.path.dirname(self.base)
+        packager = autopkglib.AutoPackager(
+            SimpleNamespace(verbose=0),
+            {"CACHE_DIR": cache, "from_input": f"{self.base}/UNPACK"},
+        )
+        arguments = {
+            "path": "%RECIPE_CACHE_DIR%/app/SourceTree.app",
+            "request": {"Root": "%RECIPE_CACHE_DIR%/APP", "n": 1},
+            "paths": ["%RECIPE_CACHE_DIR%/unpack/app.pkg", "x"],
+        }
+        step = {"Processor": "Reader", "Arguments": arguments}
+        with patch.object(autopkglib, "get_processor", return_value=Reader):
+            packager.process({"Identifier": "Base", "Input": {}, "Process": [step]})
+        self.assertEqual(seen["path"], f"{self.base}/App/Sourcetree.app")
+        self.assertEqual(seen["request"], {"Root": f"{self.base}/App", "n": 1})
+        self.assertEqual(seen["paths"], [f"{self.base}/unpack/App.pkg", "x"])
+        self.assertEqual(seen["from_input"], f"{self.base}/unpack")
+
+
 class TestAutoPackagerRecipeCacheDir(unittest.TestCase):
     """Tests for AutoPackager RECIPE_CACHE_DIR creation."""
 
@@ -458,6 +540,85 @@ class TestAutoPackagerRecipeCacheDir(unittest.TestCase):
                 packager.process(self._recipe(outside_dir))
 
             self.assertFalse(os.path.exists(outside_dir))
+
+
+class TestAutoPackagerUnpackedImages(unittest.TestCase):
+    """The steps of a recipe share an unpacked disk image, except on macOS."""
+
+    def _run(self, cache_dir, fail=False):
+        """Return where each of two steps that use the same image found it."""
+        from autopkglib.applefmt.dmg import Volume, unpacked_image
+
+        image = os.path.join(cache_dir, "a.dmg")
+        with open(image, "w"):
+            pass
+        used = []
+
+        class UsesImage(autopkglib.Processor):
+            input_variables = {}
+            output_variables = {}
+
+            def main(self):
+                with unpacked_image(image, self.env["RECIPE_CACHE_DIR"]) as volume:
+                    used.append(volume.path)
+                if fail and len(used) == 2:
+                    raise autopkglib.ProcessorError("no reason")
+
+        packager = autopkglib.AutoPackager(
+            SimpleNamespace(verbose=0), {"CACHE_DIR": cache_dir}
+        )
+        recipe = {
+            "Identifier": "com.example.images",
+            "Input": {},
+            "Process": [{"Processor": "UsesImage"}] * 2,
+        }
+        with (
+            patch.object(autopkglib, "get_processor", return_value=UsesImage),
+            patch(
+                "autopkglib.applefmt.dmg.unpack_image",
+                lambda path, destination: Volume(destination, []),
+            ),
+        ):
+            packager.process(recipe)
+        return used
+
+    @patch("autopkglib.is_windows", return_value=False)
+    @patch("autopkglib.is_mac", return_value=False)
+    def test_shared_and_removed(self, _is_mac, _is_windows):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            first, second = self._run(cache_dir)
+            self.assertEqual(first, second)
+            self.assertTrue(os.path.samefile(os.path.dirname(first), cache_dir))
+            self.assertEqual(
+                sorted(os.listdir(cache_dir)), ["a.dmg", "com.example.images"]
+            )
+
+    @patch("autopkglib.is_windows", return_value=False)
+    @patch("autopkglib.is_mac", return_value=False)
+    def test_removed_after_a_failure(self, _is_mac, _is_windows):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            with self.assertRaisesRegex(autopkglib.AutoPackagerError, "no reason"):
+                self._run(cache_dir, fail=True)
+            self.assertEqual(
+                sorted(os.listdir(cache_dir)), ["a.dmg", "com.example.images"]
+            )
+
+    @patch("autopkglib.is_windows", return_value=False)
+    @patch("autopkglib.is_mac", return_value=False)
+    def test_leftovers_do_not_stop_the_run(self, _is_mac, _is_windows):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            with (
+                patch("autopkglib.applefmt.dmg.remove_image", side_effect=OSError("x")),
+                patch("autopkglib.applefmt.dmg.log_err") as log_err,
+            ):
+                self._run(cache_dir)
+            self.assertIn("was not deleted: x", log_err.call_args.args[0])
+
+    @patch("autopkglib.is_mac", return_value=True)
+    def test_not_on_macos(self, _is_mac):
+        with tempfile.TemporaryDirectory() as cache_dir:
+            first, second = self._run(cache_dir)
+            self.assertNotEqual(first, second)
 
 
 class TestAutoPackagerGithubToken(unittest.TestCase):

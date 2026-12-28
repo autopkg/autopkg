@@ -207,6 +207,10 @@ class Packager:
         self.log.debug("pkgroot ok")
         verify_dir_and_owner(self.request["pkgdir"], self.uid)
         self.log.debug("pkgdir ok")
+        self.verify_details()
+
+    def verify_details(self) -> None:
+        """Verify the parts of the request that do not depend on the platform."""
 
         # Check name.
         if len(self.request["pkgname"]) > 80:

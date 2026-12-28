@@ -14,12 +14,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import plistlib
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
 from autopkglib import ProcessorError
 from autopkglib.MunkiInfoCreator import MunkiInfoCreator
+from tests import get_processor_module
+
+creator_module = get_processor_module(MunkiInfoCreator)
+COMPONENT_PKG = os.path.join(
+    os.path.dirname(__file__), "fixtures", "applefmt", "component.pkg"
+)
 
 
 class TestMunkiInfoCreator(unittest.TestCase):
@@ -27,6 +35,9 @@ class TestMunkiInfoCreator(unittest.TestCase):
 
     def setUp(self):
         self.processor = MunkiInfoCreator()
+        mac = patch.object(creator_module, "is_mac", return_value=True)
+        mac.start()
+        self.addCleanup(mac.stop)
         # A dmg path avoids the pkg-to-temp-directory copy in main().
         self.processor.env = {"pkg_path": "/munki/repo/pkgs/Test.dmg"}
 
@@ -62,6 +73,53 @@ class TestMunkiInfoCreator(unittest.TestCase):
             with patch.object(self.processor, "output"):
                 with self.assertRaisesRegex(ProcessorError, "failed:"):
                     self.processor.main()
+
+
+class TestMunkiInfoCreatorOffMacOS(unittest.TestCase):
+    """Off macOS the pkginfo is built in Python."""
+
+    def run_processor(self, **env):
+        processor = MunkiInfoCreator()
+        processor.env = env
+        with (
+            patch.object(creator_module, "is_mac", return_value=False),
+            patch("subprocess.Popen", side_effect=AssertionError),
+        ):
+            processor.main()
+        return processor.env["munki_info"]
+
+    def test_flat_package(self):
+        info = self.run_processor(pkg_path=COMPONENT_PKG)
+        self.assertEqual(info["name"], "component")
+        self.assertEqual(info["catalogs"], ["testing"])
+        self.assertTrue(info["receipts"])
+
+    def test_options_and_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "info.plist")
+            info = self.run_processor(
+                pkg_path=COMPONENT_PKG,
+                displayname="Display",
+                description="Words",
+                catalog="production",
+                name="Name",
+                version="9",
+                info_path=path,
+            )
+            with open(path, "rb") as f:
+                self.assertEqual(plistlib.load(f)["name"], "Name")
+        expected = {
+            "display_name": "Display",
+            "description": "Words",
+            "catalogs": ["production"],
+            "name": "Name",
+            "version": "9",
+        }
+        self.assertEqual({k: info[k] for k in expected}, expected)
+
+    def test_missing_package(self):
+        with self.assertRaisesRegex(ProcessorError, "creating pkginfo for"):
+            self.run_processor(pkg_path="/missing/Test.pkg")
 
 
 if __name__ == "__main__":

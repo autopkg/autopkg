@@ -19,6 +19,7 @@
 import os
 import plistlib
 import subprocess
+import sys
 from datetime import datetime
 
 from autopkglib import Processor, ProcessorError
@@ -26,6 +27,8 @@ from autopkglib.munkirepolibs import fetch_repo_library
 from autopkglib.munkirepolibs.MunkiLib import MunkiLib
 
 __all__ = ["MunkiImporter"]
+
+MACOS_ONLY = "is only supported on macOS, where Munki's makepkginfo runs"
 
 
 class MunkiImporter(Processor):
@@ -89,7 +92,7 @@ class MunkiImporter(Processor):
             "required": False,
             "description": (
                 "If not empty, attempt to extract and import an icon from the installer item. "
-                "Munki must be installed and available at MUNKILIB_DIR."
+                "On macOS, Munki must be installed and available at MUNKILIB_DIR."
             ),
         },
         "force_munkiimport": {
@@ -279,24 +282,62 @@ class MunkiImporter(Processor):
         # if we get here, we found no matches
         return None
 
-    def main(self) -> None:
-        library = fetch_repo_library(
-            self.env["MUNKI_REPO"],
-            self.env["MUNKI_REPO_PLUGIN"],
-            self.env["MUNKILIB_DIR"],
-            self.env.get("repo_subdirectory"),
-            self.env["force_munki_repo_lib"],
-        )
+    def _require_file_repo(self) -> None:
+        """Off macOS, only AutoPkg's own file repo library can be used."""
+        if self.env["MUNKI_REPO_PLUGIN"] != "FileRepo":
+            raise ProcessorError(
+                f"MUNKI_REPO_PLUGIN {self.env['MUNKI_REPO_PLUGIN']!r} {MACOS_ONLY}. "
+                "Use the FileRepo plugin on this platform."
+            )
+        if self.env.get("force_munki_repo_lib"):
+            raise ProcessorError(f"force_munki_repo_lib {MACOS_ONLY}.")
 
-        self.output(f"Using repo lib: {library.__class__.__name__}")
-        self.output(f"        plugin: {self.env['MUNKI_REPO_PLUGIN']}")
-        self.output(f"          repo: {self.env['MUNKI_REPO']}")
+    def _python_pkginfo(self, arguments: list[str]) -> dict:
+        """Build the pkginfo without Munki's tools."""
+        from autopkglib import munkipkginfo
 
-        # clear any pre-existing summary result
-        if "munki_importer_summary_result" in self.env:
-            del self.env["munki_importer_summary_result"]
+        try:
+            pkginfo = munkipkginfo.make_pkginfo(
+                self.env["pkg_path"],
+                arguments,
+                folder=self.env.get("RECIPE_CACHE_DIR"),
+                log=lambda message: self.output(f"WARNING: {message}"),
+            )
+            # Nothing else checks the names that end up in the repo's file names.
+            munkipkginfo.check_file_name({**pkginfo, **self.env.get("pkginfo", {})})
+        except munkipkginfo.PkginfoError as err:
+            raise ProcessorError(
+                f"creating pkginfo for {self.env['pkg_path']} failed: {err}"
+            ) from err
+        return pkginfo
+
+    def _python_icon(self, munki_repo: str, pkginfo: dict) -> str | None:
+        """Put the item's icon in the repo without Munki's tools, or return None."""
+        from autopkglib import munkiicons
+
+        folder = os.path.join(munki_repo, "icons")
+        name = pkginfo.get("icon_name") or pkginfo["name"]
+        if not os.path.splitext(name)[1]:
+            name += ".png"
+        if os.path.exists(os.path.join(folder, name)):
+            return os.path.join(folder, name)
+        icon_path = os.path.join(folder, f"{pkginfo['name']}.png")
+        try:
+            icon = munkiicons.extract_icon(
+                self.env["pkg_path"], pkginfo, self.env.get("RECIPE_CACHE_DIR")
+            )
+            os.makedirs(folder, exist_ok=True)
+            with open(icon_path, "wb") as f:
+                f.write(icon)
+        except (munkiicons.IconError, OSError) as err:
+            self.output(f"WARNING: Not importing an icon: {err}")
+            return None
+        return icon_path
+
+    def make_pkginfo(self) -> dict:
+        """Return the pkginfo for pkg_path, as makepkginfo prints it."""
         # Generate arguments for makepkginfo.
-        args = ["/usr/local/munki/makepkginfo", self.env["pkg_path"]]
+        args = []
         if self.env.get("munkiimport_pkgname"):
             args.extend(["--pkgname", self.env["munkiimport_pkgname"]])
         if self.env.get("munkiimport_appname"):
@@ -307,6 +348,9 @@ class MunkiImporter(Processor):
             args.extend(["--uninstallerpkg", self.env["uninstaller_pkg_path"]])
         if self.env.get("additional_makepkginfo_options"):
             args.extend(self.env["additional_makepkginfo_options"])
+        if sys.platform != "darwin":
+            return self._python_pkginfo(args)
+        args = ["/usr/local/munki/makepkginfo", self.env["pkg_path"], *args]
 
         # Call makepkginfo.
         try:
@@ -329,7 +373,27 @@ class MunkiImporter(Processor):
             )
 
         # Get pkginfo from output plist.
-        pkginfo = plistlib.loads(out)
+        return plistlib.loads(out)
+
+    def main(self) -> None:
+        if sys.platform != "darwin":
+            self._require_file_repo()
+        library = fetch_repo_library(
+            self.env["MUNKI_REPO"],
+            self.env["MUNKI_REPO_PLUGIN"],
+            self.env["MUNKILIB_DIR"],
+            self.env.get("repo_subdirectory"),
+            self.env["force_munki_repo_lib"],
+        )
+
+        self.output(f"Using repo lib: {library.__class__.__name__}")
+        self.output(f"        plugin: {self.env['MUNKI_REPO_PLUGIN']}")
+        self.output(f"          repo: {self.env['MUNKI_REPO']}")
+
+        # clear any pre-existing summary result
+        if "munki_importer_summary_result" in self.env:
+            del self.env["munki_importer_summary_result"]
+        pkginfo = self.make_pkginfo()
 
         # copy any keys from pkginfo in self.env
         if "pkginfo" in self.env:
@@ -408,21 +472,26 @@ class MunkiImporter(Processor):
         # import pkg
         install_path = library.copy_pkg_to_repo(pkginfo, self.env["pkg_path"])
         install_prefix = os.path.join(library.munki_repo, "pkgs")
+        # Munki item locations always use "/", whatever the local separator is.
         pkginfo["installer_item_location"] = os.path.relpath(
             install_path, install_prefix
-        )
+        ).replace(os.sep, "/")
         self.env["pkg_repo_path"] = install_path
 
         if self.env.get("uninstaller_pkg_path"):
             uninstall_path = library.copy_pkg_to_repo(
                 pkginfo, self.env.get("uninstaller_pkg_path")
             )
-            pkginfo["uninstaller_item_location"] = uninstall_path.partition("pkgs/")[2]
+            pkginfo["uninstaller_item_location"] = uninstall_path.replace(
+                os.sep, "/"
+            ).partition("pkgs/")[2]
             pkginfo["uninstallable"] = True
 
         # import icon
         icon_path = None
-        if self.env.get("extract_icon"):
+        if self.env.get("extract_icon") and sys.platform != "darwin":
+            icon_path = self._python_icon(library.munki_repo, pkginfo)
+        elif self.env.get("extract_icon"):
             # munki library is needed to extract and import icons
             if isinstance(library, MunkiLib):
                 icon_library = library

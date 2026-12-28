@@ -18,19 +18,23 @@
 
 import plistlib
 import subprocess
+from collections.abc import Mapping
 
-from autopkglib import APLooseVersion, Processor, ProcessorError, log_err
-
-try:
-    from Foundation import NSDictionary
-except ImportError:
-    log_err("WARNING: Failed 'from Foundation import NSDictionary' in " + __name__)
+from autopkglib import (
+    APLooseVersion,
+    Processor,
+    ProcessorError,
+    is_mac,
+    match_path_case,
+)
 
 __all__ = ["MunkiInstallsItemsCreator"]
 
 
 class MunkiInstallsItemsCreator(Processor):
-    """Generates an installs array for a pkginfo file."""
+    """Generates an installs array for a pkginfo file.
+
+    This uses Munki's makepkginfo. Off macOS it is done in Python."""
 
     description = __doc__
     lifecycle = {"introduced": "0.1.0"}
@@ -71,15 +75,29 @@ class MunkiInstallsItemsCreator(Processor):
         }
     }
 
-    def create_installs_items(self) -> None:
-        """Calls makepkginfo to create an installs array."""
-        faux_root = ""
-        if self.env.get("faux_root"):
-            faux_root = self.env["faux_root"].rstrip("/")
+    def python_installs(self, paths: list[str], faux_root: str = "") -> list[dict]:
+        """Creates an installs array without Munki's tools."""
+        from autopkglib.munkipkginfo import PkginfoError, installs_items
 
+        installs_array = []
+        for path in paths:
+            try:
+                items, missing = installs_items([match_path_case(path, faux_root)])
+            except PkginfoError as err:
+                raise ProcessorError(f"creating pkginfo failed: {err}") from err
+            if missing:
+                self.output(f"Item {path} doesn't exist. Skipping.")
+            for item in items:
+                # The recipe's spelling, like makepkginfo on a disk that ignores case.
+                item["path"] = path if path == "/" else path.removesuffix("/")
+            installs_array.extend(items)
+        return installs_array
+
+    def makepkginfo_installs(self, paths: list[str]) -> list[dict]:
+        """Calls makepkginfo to create an installs array."""
         args = ["/usr/local/munki/makepkginfo"]
-        for item in self.env["installs_item_paths"]:
-            args.extend(["-f", faux_root + item])
+        for path in paths:
+            args.extend(["-f", path])
 
         # Call makepkginfo.
         try:
@@ -97,7 +115,19 @@ class MunkiInstallsItemsCreator(Processor):
 
         # Get pkginfo from output plist.
         pkginfo = plistlib.loads(out)
-        installs_array = pkginfo.get("installs", [])
+        return pkginfo.get("installs", [])
+
+    def create_installs_items(self) -> None:
+        """Creates an installs array and adds it to additional_pkginfo."""
+        faux_root = ""
+        if self.env.get("faux_root"):
+            faux_root = self.env["faux_root"].rstrip("/")
+
+        paths = [faux_root + item for item in self.env["installs_item_paths"]]
+        if is_mac():
+            installs_array = self.makepkginfo_installs(paths)
+        else:
+            installs_array = self.python_installs(paths, faux_root)
 
         for item in installs_array:
             if faux_root and item["path"].startswith(faux_root):
@@ -141,7 +171,7 @@ class MunkiInstallsItemsCreator(Processor):
                 if isinstance(self.env["version_comparison_key"], str):
                     cmp_key = self.env["version_comparison_key"]
                 # It it's a dict, find if there's a key that matches a path
-                elif isinstance(self.env["version_comparison_key"], NSDictionary):
+                elif isinstance(self.env["version_comparison_key"], Mapping):
                     for path, key in list(self.env["version_comparison_key"].items()):
                         if path == item["path"]:
                             cmp_key = key

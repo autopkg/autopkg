@@ -26,18 +26,6 @@ flatpkgpacker = importlib.import_module("autopkglib.FlatPkgPacker")
 
 
 class TestFlatPkgPacker(unittest.TestCase):
-    def test_flatten_raises_on_non_mac(self):
-        processor = FlatPkgPacker()
-
-        with (
-            patch("autopkglib.is_mac", return_value=False),
-            patch.object(flatpkgpacker, "is_mac", return_value=False),
-        ):
-            with self.assertRaisesRegex(
-                ProcessorError, "Flat package packing is only supported on macOS"
-            ):
-                processor.flatten("/path/to/source", "/path/to/dest.pkg")
-
     def test_flatten_wraps_launch_error(self):
         processor = FlatPkgPacker()
 

@@ -491,8 +491,11 @@ def main():
             "--quiet",
         ]
     )
+    # The update_requirements workflow appends the same pip options.
+    with open(os.path.join(autopkg_root, "requirements-pip-options.txt")) as f:
+        pip_options = f.read()
     with open(requirements_txt_path, "a") as f:
-        f.write("--no-binary :all:\n")
+        f.write(pip_options)
     requirements_changed = (
         subprocess.run(
             ["git", "diff", "--quiet", "requirements.txt"],

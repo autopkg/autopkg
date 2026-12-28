@@ -16,6 +16,7 @@
 
 import os
 import plistlib
+import shutil
 import sys
 import unittest
 from copy import deepcopy
@@ -24,6 +25,8 @@ from unittest.mock import patch
 
 from autopkglib import ProcessorError
 from autopkglib.AppPkgCreator import AppPkgCreator
+from autopkglib.PkgCreator import PkgCreator
+from tests import get_processor_module
 
 _AppPkgCreator_mod = sys.modules[AppPkgCreator.__module__]
 
@@ -32,6 +35,12 @@ class TestAppPkgCreator(unittest.TestCase):
     """Test class for AppPkgCreator processor."""
 
     def setUp(self):
+        # These cover autopkgserver. test_pythonpackager.py covers building in Python.
+        mac = patch.object(
+            get_processor_module(PkgCreator), "is_mac", return_value=True
+        )
+        mac.start()
+        self.addCleanup(mac.stop)
         self.tmp_dir = TemporaryDirectory()
         self.app_path = os.path.join(self.tmp_dir.name, "TestApp.app")
         self.bundle_id = "com.example.testapp"
@@ -405,6 +414,15 @@ class TestAppPkgCreator(unittest.TestCase):
 
         with self.assertRaisesRegex(ProcessorError, "Can't copy"):
             self.processor.package_app(app_path)
+
+    def test_package_app_says_why_a_file_was_not_copied(self):
+        """copytree collects what went wrong, and that error has no strerror."""
+        app_path = self._create_test_app(self.app_path)
+        reasons = [("a", "b", "No space left on device"), ("c", "d", "Other")]
+        failed = shutil.Error(reasons)
+        with patch.object(_AppPkgCreator_mod.shutil, "copytree", side_effect=failed):
+            with self.assertRaisesRegex(ProcessorError, "No space left on device"):
+                self.processor.package_app(app_path)
 
     @patch.object(AppPkgCreator, "package_app")
     @patch.object(_AppPkgCreator_mod, "glob", return_value=["/some/dir/TestApp.app"])
