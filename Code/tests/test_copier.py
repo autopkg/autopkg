@@ -18,6 +18,7 @@ import os
 import plistlib
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from autopkglib import ProcessorError
@@ -126,6 +127,73 @@ class TestCopier(unittest.TestCase):
         mock_copy.assert_called_once_with(
             "source1", self.glob_env["destination_path"], overwrite=True
         )
+
+    def test_expand_image_path_before_mounting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / "Sample SDK 2" / "Samples.dmg"
+            image.parent.mkdir()
+            image.touch()
+            mount_point = root / "mounted"
+            mount_point.mkdir()
+            (mount_point / "demo.txt").write_text("example")
+
+            pattern = root / "Sample SDK *" / "Samples.dmg"
+            for inner_path, expected_file in [("", "demo.txt"), ("*.txt", "")]:
+                with self.subTest(inner_path=inner_path):
+                    dest = root / ("dir" if not inner_path else "file")
+                    self.processor.env = {
+                        "source_path": f"{pattern}/{inner_path}",
+                        "destination_path": str(dest),
+                    }
+                    with (
+                        patch.object(
+                            self.processor, "mount", return_value=str(mount_point)
+                        ) as mount,
+                        patch.object(self.processor, "unmount_if_mounted") as unmount,
+                    ):
+                        self.processor.main()
+                    mount.assert_called_once_with(str(image))
+                    unmount.assert_called_once_with(str(image))
+                    self.assertEqual((dest / expected_file).read_text(), "example")
+
+    def test_unmatched_image_glob_does_not_mount(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.processor.env = {
+                "source_path": f"{tmp}/unknown*/Samples.dmg/example",
+                "destination_path": os.path.join(tmp, "dest"),
+            }
+            with (
+                patch.object(self.processor, "mount") as mount,
+                self.assertRaisesRegex(ProcessorError, "with glob"),
+            ):
+                self.processor.main()
+            mount.assert_not_called()
+
+    def test_existing_image_name_with_glob_characters_is_literal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            image = root / "Samples[1].dmg"
+            image.touch()
+            (root / "Samples1.dmg").touch()
+            mount_point = root / "mounted"
+            mount_point.mkdir()
+            (mount_point / "demo.txt").write_text("example")
+            dest = root / "copy"
+            self.processor.env = {
+                "source_path": f"{image}/demo.txt",
+                "destination_path": str(dest),
+            }
+            with (
+                patch.object(
+                    self.processor, "mount", return_value=str(mount_point)
+                ) as mount,
+                patch.object(self.processor, "unmount_if_mounted") as unmount,
+            ):
+                self.processor.main()
+            mount.assert_called_once_with(str(image))
+            unmount.assert_called_once_with(str(image))
+            self.assertEqual(dest.read_text(), "example")
 
     def test_copy_file_over_existing_directory(self):
         """copy replaces an existing directory with a source file."""

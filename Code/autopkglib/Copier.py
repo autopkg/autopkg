@@ -77,6 +77,26 @@ class Copier(DmgMounter):
         except Exception as err:
             raise ProcessorError(f"Can't copy {source_item} to {dest_item}: {err}")
 
+    def _first_source_match(self, source_path, matches):
+        """Select the first glob result and report ambiguous matches."""
+        if len(matches) == 0:
+            raise ProcessorError(f"Error processing path '{source_path}' with glob. ")
+        matched_source_path = matches[0]
+        if len(matches) > 1:
+            self.output(
+                f"WARNING: Multiple paths match 'source_path' glob '{source_path}':"
+            )
+            for match in matches:
+                self.output(f"  - {match}")
+
+        if [c for c in "*?[]!" if c in source_path]:
+            self.output(
+                f"Using path '{matched_source_path}' matched from "
+                f"globbed '{source_path}'."
+            )
+
+        return matched_source_path
+
     def main(self) -> None:
         source_path = self.env["source_path"]
         # Check if we're trying to copy something inside a dmg.
@@ -88,6 +108,11 @@ class Copier(DmgMounter):
         )
         try:
             if dmg:
+                # Keep existing image names (including literal brackets) intact.
+                if glob.has_magic(dmg_path) and not os.path.exists(dmg_path):
+                    dmg_path = self._first_source_match(
+                        dmg_path, glob.glob(dmg_path, recursive=True)
+                    )
                 # Mount dmg and copy path inside.
                 mount_point = self.mount(dmg_path)
                 source_path, matches = self.glob_paths_in_mount(
@@ -96,23 +121,7 @@ class Copier(DmgMounter):
             else:
                 # process path with glob.glob
                 matches = glob.glob(source_path, recursive=True)
-            if len(matches) == 0:
-                raise ProcessorError(
-                    f"Error processing path '{source_path}' with glob. "
-                )
-            matched_source_path = matches[0]
-            if len(matches) > 1:
-                self.output(
-                    f"WARNING: Multiple paths match 'source_path' glob '{source_path}':"
-                )
-                for match in matches:
-                    self.output(f"  - {match}")
-
-            if [c for c in "*?[]!" if c in source_path]:
-                self.output(
-                    f"Using path '{matched_source_path}' matched from "
-                    f"globbed '{source_path}'."
-                )
+            matched_source_path = self._first_source_match(source_path, matches)
 
             # do the copy
             self.copy(
