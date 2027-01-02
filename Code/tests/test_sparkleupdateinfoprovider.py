@@ -389,6 +389,26 @@ class TestSparkleUpdateInfoProvider(unittest.TestCase):
         self.assertIn("http(s) URL", str(context.exception))
         mock_fetch.assert_not_called()
 
+    def test_empty_description_elements(self):
+        """Empty appcast elements should behave like missing ones."""
+        self.processor.env["pkginfo_keys_to_copy_from_sparkle_feed"] = ["description"]
+        for elements, expected in (
+            (b"<description/>", ""),
+            (
+                b"<sparkle:releaseNotesLink/> <description>Notes</description>",
+                "<html><body>Notes</body></html>",
+            ),
+        ):
+            with self.subTest(elements=elements):
+                feed = self._create_sample_appcast_xml().replace(
+                    b"<item>", b"<item>" + elements, 1
+                )
+                with patch.object(self.processor, "get_feed_data", return_value=feed):
+                    self.processor.main()
+                self.assertEqual(
+                    self.processor.env["additional_pkginfo"]["description"], expected
+                )
+
     def test_handle_pkginfo_with_description_data(self):
         """Test that handle_pkginfo formats inline description data."""
         self.processor.env["pkginfo_keys_to_copy_from_sparkle_feed"] = ["description"]

@@ -333,11 +333,11 @@ class SparkleUpdateInfoProvider(URLGetter):
                     )
             # Format description
             if "description" in sparkle_pkginfo_keys:
-                if "description_url" in latest.keys():
+                if latest.get("description_url"):
                     description = self.fetch_content(
                         self.validate_description_url(latest["description_url"])
                     )
-                elif "description_data" in latest.keys():
+                elif latest.get("description_data"):
                     description = (
                         "<html><body>" + latest["description_data"] + "</body></html>"
                     ).encode("UTF-8")
